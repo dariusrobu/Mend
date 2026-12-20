@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./Maac/Assets/MendMonogramIcon.png" alt="Mend app icon" width="160" />
+</p>
+
 # Mend
 
 Mend puts window tools, app launchers, and desktop widgets in one Mac app. Start with one feature and turn on the others when you need them.
