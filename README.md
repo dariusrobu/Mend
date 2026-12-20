@@ -14,7 +14,7 @@ This is a beta for **macOS 14 (Sonoma) or later**. The download contains one app
 
 ### First launch
 
-This build is locally signed, not signed with an Apple Developer ID or notarized. macOS may stop it from opening on the first attempt. Only if you downloaded it from this repository and trust the download, follow [Apple's instructions](https://support.apple.com/en-us/102445): try opening the app, then check **System Settings → Privacy & Security → Open Anyway**. Don't disable Gatekeeper. If macOS warns that the app is damaged or contains malware, stop and report it.
+This build is locally signed, not signed with an Apple Developer ID or notarized. macOS may stop it from opening on the first attempt. Only if you downloaded it from this repository and trust the download, follow [Apple's instructions](https://support.apple.com/en-us/102445): try opening the app, then check **System Settings → Privacy & Security → Open Anyway**.
 
 ## Get started
 
