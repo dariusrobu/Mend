@@ -2,6 +2,10 @@
 
 Mend puts window tools, app launchers, and desktop widgets in one Mac app. Start with one feature and turn on the others when you need them.
 
+## Why Mend?
+
+I built Mend because I was running a separate Mac utility for every little thing. Mend brings five of mine together: BackForth for mouse shortcuts, Menuu for menu bar cleanup, Radiaal for app launching, Hairline for media, your agenda and a file shelf, and OneFocus for keeping one priority in sight. It also adds window snapping and desktop widgets, so you can set up more of your Mac from one place.
+
 ## Download and install
 
 **[Download Mend for macOS](https://github.com/dariusrobu/Mend/releases/download/v0.3.2.1/Mend-0.3.2.1.dmg)**
