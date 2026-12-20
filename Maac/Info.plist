@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>Mend</string>
+  <key>CFBundleDisplayName</key><string>Mend</string>
+  <key>CFBundleIdentifier</key><string>com.robu.Maac</string>
+  <key>CFBundleExecutable</key><string>Mend</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.3.2.1</string>
+  <key>CFBundleVersion</key><string>19</string>
+  <key>CFBundleIconFile</key><string>Mend</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSScreenCaptureUsageDescription</key><string>Mend shows small previews of your open windows when you hover over an app in the Dock.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>Mend shows events in Hairline and the next event on your desktop.</string>
+  <key>NSCalendarsUsageDescription</key><string>Mend shows events in Hairline and the next event on your desktop.</string>
+  <key>NSRemindersFullAccessUsageDescription</key><string>Mend reads incomplete reminders due on the selected Hairline day. Mend does not change reminders.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>Mend lists connected Bluetooth accessories that provide the standard battery service in its optional desktop widget.</string>
+  <key>NSLocationUsageDescription</key><string>Mend uses your location to show local weather.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>Mend uses your location to show local weather.</string>
+</dict></plist>
