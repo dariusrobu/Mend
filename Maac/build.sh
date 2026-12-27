@@ -45,6 +45,7 @@ cp Info.plist "$build_dir/Mend.app/Contents/Info.plist"
 ditto "$build_dir/mediaremote-adapter/MediaRemoteAdapter.framework" "$build_dir/Mend.app/Contents/Resources/MediaRemoteAdapter.framework"
 cp Vendor/mediaremote-adapter/bin/mediaremote-adapter.pl "$build_dir/Mend.app/Contents/Resources/"
 cp Vendor/mediaremote-adapter/LICENSE "$build_dir/Mend.app/Contents/Resources/MediaRemoteAdapter-LICENSE.txt"
+cp ../LICENSE "$build_dir/Mend.app/Contents/Resources/Mend-LICENSE.txt"
 # Keep the development designated requirement stable across test rebuilds
 # when the caller provides an existing local signing identity.
 codesign --force --deep --sign "${MEND_SIGN_IDENTITY:--}" "$build_dir/Mend.app"

@@ -122,6 +122,10 @@ Run `zsh create-dmg.sh` to package a locally signed development DMG. The build t
 
 Have an idea or found a bug? [Open an issue](https://github.com/dariusrobu/Mend/issues). Include your macOS version, Mac architecture, Mend version and steps to reproduce. Review any diagnostics for personal information before sharing. Beta feedback is especially welcome for multi-display layouts, desktop gestures and window management.
 
+## License
+
+Mend’s original code is **source-available under the [MIT License with the Commons Clause v1.0 condition](LICENSE)**. Personal and internal professional use, modification, and free redistribution are permitted subject to the license terms. Selling Mend, or a product or service whose value derives entirely or substantially from Mend, requires separate permission from the licensor. This is not an OSI-approved open-source license. Separately licensed third-party components retain their own terms; MediaRemote Adapter remains BSD 3-Clause.
+
 ## Credits
 
 Mend brings together BackForth, Menuu, Radiaal, Hairline and OneFocus. It uses [Open-Meteo](https://open-meteo.com/) for weather and bundles [MediaRemote Adapter](https://github.com/ungive/mediaremote-adapter), licensed under BSD 3-Clause.
