@@ -59,6 +59,11 @@ struct HairlineModulesTests {
         precondition(HairlineModuleActivity(preferences: all, open: false, tab: .home).timer == .hidden)
         let shelf = HairlineModuleActivity(preferences: all, open: true, tab: .shelf)
         precondition(shelf.shelf && shelf.timer == .hidden)
+        precondition(HairlineTimerState.parseMinutes(" 37 ") == 37)
+        precondition(HairlineTimerState.parseMinutes("180") == 180)
+        for invalid in ["", "0", "181", "-1", "3.5", "25m", "999999999999999999999999"] {
+            precondition(HairlineTimerState.parseMinutes(invalid) == nil)
+        }
         var timer = HairlineTimerState()
         let now = Date(timeIntervalSinceReferenceDate: 1000)
         timer.setMinutes(1)

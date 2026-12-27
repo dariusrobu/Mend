@@ -69,3 +69,15 @@ enum MendDDCBrightnessPacket {
         return (max, current)
     }
 }
+
+
+// Compact pop-up: size by the actual active rows, not a hard-coded empty panel.
+enum MendAudioQuickLayout {
+    enum Row { case adjustable, unavailable, error }
+    static func rowsHeight(_ rows: [Row]) -> CGFloat {
+        guard !rows.isEmpty else { return 0 }
+        return rows.reduce(CGFloat(0)) { height, row in
+            height + (row == .adjustable ? 46 : row == .unavailable ? 34 : 86)
+        } + CGFloat(rows.count - 1) * 7
+    }
+}

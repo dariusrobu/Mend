@@ -204,25 +204,66 @@ private struct HairlineTimerPill: View {
 
 private struct HairlineTimerSection: View {
     @ObservedObject var timer: HairlineTimerStore
+    @State private var draft = ""
+    @FocusState private var editingMinutes: Bool
+    private var validMinutes: Int? { HairlineTimerState.parseMinutes(draft) }
+    private func syncDraft() { draft = String(timer.state.duration / 60) }
+    @discardableResult private func commit() -> Bool {
+        guard !timer.state.running, let minutes = validMinutes else { return false }
+        if minutes != timer.state.duration / 60 { timer.setMinutes(minutes) }
+        syncDraft()
+        return true
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("Timer", systemImage: "timer")
                 .font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.7))
             HStack(spacing: 10) {
-                Text(timer.state.finished ? "Done" : timer.display)
-                    .font(.system(size: 23, weight: .semibold, design: .rounded)).monospacedDigit()
-                    .frame(minWidth: 75, alignment: .leading)
-                Stepper(value: Binding(get: { timer.state.duration / 60 }, set: { timer.setMinutes($0) }), in: 1...180) {
-                    Text("\(timer.state.duration / 60)m").font(.caption).monospacedDigit()
-                }.frame(maxWidth: 116).disabled(timer.state.running)
+                Button { if !timer.state.running { editingMinutes = true } } label: {
+                    Text(timer.state.finished ? "Done" : timer.display)
+                        .font(.system(size: 23, weight: .semibold, design: .rounded)).monospacedDigit()
+                        .frame(minWidth: 75, alignment: .leading)
+                }.buttonStyle(.plain)
+                    .disabled(timer.state.running)
+                    .help("Click to enter the timer duration in minutes")
+                HStack(spacing: 3) {
+                    TextField("Minutes", text: $draft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption.monospacedDigit())
+                        .multilineTextAlignment(.center)
+                        .frame(width: 43)
+                        .focused($editingMinutes)
+                        .accessibilityLabel("Timer minutes")
+                        .onSubmit { if commit() { editingMinutes = false } }
+                        .onExitCommand { syncDraft(); editingMinutes = false }
+                    Text("min").font(.caption).foregroundStyle(.secondary)
+                    Stepper("", value: Binding(get: { validMinutes ?? timer.state.duration / 60 },
+                        set: { timer.setMinutes($0); syncDraft() }), in: 1...180)
+                        .labelsHidden().controlSize(.small)
+                }.disabled(timer.state.running)
+                    .help("Enter 1–180 minutes and press Return or Start")
+                    .overlay(alignment: .bottom) {
+                        if !timer.state.running && editingMinutes && validMinutes == nil {
+                            Text("1–180 min").font(.system(size: 9))
+                                .foregroundStyle(.orange).offset(y: 13)
+                        }
+                    }
                 Spacer(minLength: 0)
                 Button(timer.state.running ? "Pause" : timer.remaining < timer.state.duration && !timer.state.finished ? "Resume" : "Start") {
-                    timer.state.running ? timer.pause() : timer.start()
+                    if timer.state.running { timer.pause() }
+                    else if commit() { editingMinutes = false; timer.start() }
                 }.buttonStyle(.borderedProminent).controlSize(.small)
-                Button { timer.reset() } label: { Image(systemName: "arrow.counterclockwise") }
+                    .disabled(!timer.state.running && validMinutes == nil)
+                Button { timer.reset(); syncDraft(); editingMinutes = false } label: { Image(systemName: "arrow.counterclockwise") }
                     .buttonStyle(.bordered).controlSize(.small).help("Reset timer")
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .onAppear { syncDraft() }
+            .onChange(of: timer.state.duration) { _, _ in if !editingMinutes { syncDraft() } }
+            .onChange(of: timer.state.running) { _, running in if running { editingMinutes = false; syncDraft() } }
+            .onChange(of: editingMinutes) { old, current in
+                if old && !current { if !commit() { syncDraft() } }
+            }
     }
 }
 

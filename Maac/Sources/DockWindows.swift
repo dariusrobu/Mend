@@ -195,6 +195,7 @@ final class DockWindowsController: NSObject, NSWindowDelegate {
     private var clickMonitor: Any?
     private var frontmostObserver: NSObjectProtocol?
     private var lastActivePID: pid_t?
+    private var lastActivationAt = Date.distantPast
     private var lastClick: Date = .distantPast
     private var hoverPID: pid_t?
     private var hoverWasActive = false
@@ -250,7 +251,12 @@ final class DockWindowsController: NSObject, NSWindowDelegate {
             lastActivePID=NSWorkspace.shared.frontmostApplication?.processIdentifier
             frontmostObserver=NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didActivateApplicationNotification,object:nil,queue:.main){[weak self] notification in
                 if let app=notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication{
-                    Task{@MainActor in self?.lastActivePID=app.processIdentifier}
+                    Task{@MainActor in
+                        guard let self else{return}
+                        if self.lastActivePID != app.processIdentifier {
+                            self.lastActivePID=app.processIdentifier;self.lastActivationAt=Date()
+                        }
+                    }
                 }
             }
         }
@@ -302,15 +308,48 @@ final class DockWindowsController: NSObject, NSWindowDelegate {
         timer?.tolerance = 0.035
     }
     private func dockClicked() {
+        let pointer = NSEvent.mouseLocation
+        let now = Date()
         guard running, !pickerPaused, !previewMode, options.clickActiveToMinimize == true,
-              Date().timeIntervalSince(lastClick) > 0.35,
-              AXIsProcessTrusted(), pointerNearDock(NSEvent.mouseLocation),
-              let target=lastDockTarget, let anchor=target.iconFrame,
-              anchor.insetBy(dx:-3,dy:-3).contains(NSEvent.mouseLocation) else { return }
-        lastClick = Date()
+              now.timeIntervalSince(lastClick) > 0.35,
+              AXIsProcessTrusted(), pointerNearDock(pointer) else { return }
+        // Capture activation state at the click, not when asynchronous AX
+        // hit-testing finishes. A click on a different app must remain native.
+        let active = lastActivePID
+        let stableActive = now.timeIntervalSince(lastActivationAt) > 0.35
+        lastClick = now
+        let epoch = probeEpoch
+        if let target = lastDockTarget, let anchor = target.iconFrame,
+           anchor.insetBy(dx: -3, dy: -3).contains(pointer) {
+            toggleDockTarget(target, clickAt: now, active: active,
+                             stableActive: stableActive, epoch: epoch)
+            return
+        }
+        // A fast click may precede the hover timer. Resolve the real Dock
+        // item once, only on the explicit click; no new polling or event
+        // suppression and no Accessibility work on the input callback.
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        let quartz = DockPreviewPlacement.quartzPoint(pointer, primaryTop: top)
+        let dockPIDs = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").map(\.processIdentifier))
+        let apps = NSWorkspace.shared.runningApplications, config = options
+        axWorker.async { [weak self] in
+            guard let self else { return }
+            let target = self.dockTarget(at: pointer, quartzPoint: quartz, primaryTop: top, dockPIDs: dockPIDs, apps: apps, options: config)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let target, self.probeEpoch == epoch, self.lastClick == now else { return }
+                self.toggleDockTarget(target, clickAt: now, active: active,
+                                      stableActive: stableActive, epoch: epoch)
+            }
+        }
+    }
+
+    private func toggleDockTarget(_ target: DockTarget, clickAt: Date, active: pid_t?, stableActive: Bool, epoch: Int) {
+        guard running, !pickerPaused, !previewMode, options.clickActiveToMinimize == true,
+              probeEpoch == epoch, lastClick == clickAt,
+              !target.app.isTerminated else { return }
         let app = target.app
         let pid = app.processIdentifier
-        let epoch=probeEpoch,gate=clickGate
+        let gate=clickGate
         if let previous = toggledWindows.removeValue(forKey: pid) {
             axWorker.async { [weak self] in
                 guard let self else{return}
@@ -322,7 +361,8 @@ final class DockWindowsController: NSObject, NSWindowDelegate {
             }
             return
         }
-        guard hoverPID == pid, hoverWasActive, lastActivePID == pid, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+        guard active == pid, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              (stableActive || (hoverPID == pid && hoverWasActive)) else { return }
         let context=ownWindowFrames(pid:pid)
         // Do not block or consume the native mouse event. Scan on a bounded worker.
         axWorker.async { [weak self] in
@@ -330,7 +370,7 @@ final class DockWindowsController: NSObject, NSWindowDelegate {
             let windows=self.accessibleWindows(pid:pid,context:context).filter{!$0.minimized && $0.fullscreen != true}
             DispatchQueue.main.asyncAfter(deadline:.now()+0.16){[weak self] in
                 guard let self,self.running,!self.pickerPaused,self.probeEpoch==epoch,self.options.clickActiveToMinimize==true,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier==pid else{return}
+                      self.lastClick == clickAt, NSWorkspace.shared.frontmostApplication?.processIdentifier==pid else{return}
                 self.axWorker.async{[weak self] in
                     let minimized=windows.prefix(12).compactMap{entry->AXUIElement? in
                         guard gate.allowed() else{return nil}
@@ -338,6 +378,7 @@ final class DockWindowsController: NSObject, NSWindowDelegate {
                     }
                     DispatchQueue.main.async{
                         guard let self,self.probeEpoch==epoch else{return}
+                        Diagnostics.log("DOCK_WINDOWS click minimize candidates=\(windows.count) changed=\(minimized.count)")
                         if !minimized.isEmpty{self.toggledWindows[pid]=minimized}
                         if self.toggledWindows.count>16{self.toggledWindows.removeAll()}
                         self.pendingPID=nil;self.rejectedPID=nil;self.dismissedUntil=Date().addingTimeInterval(0.65);self.hide()
@@ -378,6 +419,10 @@ final class DockWindowsController: NSObject, NSWindowDelegate {
         probeEpoch += 1;probeBusy=false;lastDockTarget=nil;windowScanPID=nil
         pendingPID=nil;lastProbePointer=nil
         if paused{timer?.invalidate();timer=nil;hide()} else {armNearDock()}
+    }
+    var onboardingPreviewOptions: DockPreviewOptions { options }
+    func updateOnboardingPreview(_ edit: (inout DockPreviewOptions) -> Void) {
+        var next = options; edit(&next); applyPreviewOptions(next)
     }
     private func applyPreviewOptions(_ newValue:DockPreviewOptions){
         var next=newValue;next.normalize();guard next != options else{return}
@@ -670,10 +715,10 @@ final class DockWindowsController: NSObject, NSWindowDelegate {
             let row=DockWindowRow(frame:layout.frame(index:index),entry:entry,fallbackIcon:icon,isFront:active,options:options,thumbnailHeight:layout.thumbnailHeight)
             document.addSubview(row)
             if let app {
-                row.onSelect={[weak self,weak app] in guard let self,let app else{return};self.activate(entry,in:app)}
+                row.onSelect={[weak self] in self?.activate(entry,in:app)}
                 row.onClose={[weak self] in self?.performWindowButton(entry,attribute:kAXCloseButtonAttribute as String)}
-                row.onMinimize={[weak self,weak app] in guard let self,let app else{return};self.performWindowIntent(.toggleMinimize,entry:entry,app:app)}
-                row.onZoom={[weak self,weak app] in guard let self,let app else{return};self.performWindowIntent(.toggleFullscreen,entry:entry,app:app)}
+                row.onMinimize={[weak self] in self?.performWindowIntent(.toggleMinimize,entry:entry,app:app)}
+                row.onZoom={[weak self] in self?.performWindowIntent(.toggleFullscreen,entry:entry,app:app)}
             }
             return row
         }
@@ -925,15 +970,44 @@ final class DockWindowsController: NSObject, NSWindowDelegate {
     }
 
     private func activate(_ entry: DockWindowEntry, in app: NSRunningApplication) {
-        hide()
-        if entry.minimized {
-            _ = AXUIElementSetAttributeValue(entry.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        guard AXIsProcessTrusted(), !app.isTerminated else { return }
+        // New explicit window choice supersedes old focus work. Never raise a
+        // different window just because activation focused the application.
+        windowActionTask?.cancel()
+        hide(); pendingPID = nil; lastProbePointer = nil
+        let element = entry.element, pid = app.processIdentifier
+        windowActionTask = Task { [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { self.windowActionTask = nil } }
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(element, &owner) == .success, owner == pid else { return }
+            AXUIElementSetMessagingTimeout(element, 0.12)
+            if self.attribute(element, kAXMinimizedAttribute as String) as? Bool == true {
+                guard await self.setWindowState(element, attribute: kAXMinimizedAttribute as String,
+                    value: false, buttonAttribute: nil) else { return }
+            }
+            guard !Task.isCancelled, !app.isTerminated else { return }
+            _ = app.activate(options: [])
+            let application = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(application, 0.12)
+            var last: AXError = .cannotComplete
+            for attempt in 0..<3 {
+                guard !Task.isCancelled, !app.isTerminated, self.running, !self.pickerPaused else { return }
+                if attempt > 0 {
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                }
+                // Main/focused are best-effort public AX attributes. Raise
+                // last: activation and a focus change can otherwise reorder
+                // a different window after a successful raise.
+                _ = AXUIElementSetAttributeValue(element, kAXMainAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementSetAttributeValue(application, kAXFocusedWindowAttribute as CFString, element)
+                last = AXUIElementPerformAction(element, kAXRaiseAction as CFString)
+                if last == .success, let focused = self.attribute(application, kAXFocusedWindowAttribute as String),
+                   CFEqual(focused, element) { break }
+                if attempt < 2 { try? await Task.sleep(nanoseconds: 120_000_000) }
+            }
+            Diagnostics.log("DOCK_WINDOWS select targeted raise=\(last.rawValue)")
         }
-        _ = app.activate(options: [])
-        let raised = AXUIElementPerformAction(entry.element, kAXRaiseAction as CFString)
-        let application = AXUIElementCreateApplication(app.processIdentifier)
-        _ = AXUIElementSetAttributeValue(application, kAXFocusedWindowAttribute as CFString, entry.element)
-        Diagnostics.log("DOCK_WINDOWS activate app=\(app.localizedName ?? "unknown") raise=\(raised.rawValue)")
     }
 
     private func loadThumbnails(for app: NSRunningApplication, generation: Int) {

@@ -31,6 +31,7 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     private var unifiedDockSettingsWindow: NSWindow?
     private var screenRefreshTask: Task<Void, Never>?
     private var settingsHubWindow: NSWindow?
+    private var onboardingWindow: NSWindow?
     private let hub = MendSettingsHubModel()
     private let dockVisibility = MendDockVisibility()
     private var screenObserver: NSObjectProtocol?
@@ -44,6 +45,12 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     private weak var focusQuickMenu: NSMenu?
     private weak var focusQuickItem: NSMenuItem?
     private var audioDetailsPrewarmed = false
+    private var audioStatusItem: NSStatusItem?
+    private var audioStatusMenu: NSMenu?
+    private var audioStatusMenuItem: NSMenuItem?
+    private weak var audioStatusOutputItem: NSMenuItem?
+    private weak var audioQuickOutputItem: NSMenuItem?
+    private var audioStatusPrewarmed = false
     private weak var audioQuickMenu: NSMenu?
     private weak var audioQuickItem: NSMenuItem?
     private weak var brightnessQuickMenu: NSMenu?
@@ -113,6 +120,7 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         updateMenu()
     }
     private func refreshModuleStates() {
+        updateAudioStatusItem()
         let states = Dictionary(uniqueKeysWithValues: MendFeature.allCases.map { ($0, featureEnabled($0)) })
         if hub.moduleStates != states { hub.moduleStates = states }
         for (feature, item) in moduleSwitches {
@@ -144,7 +152,7 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     private var stopAwakeItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Diagnostics.log("START version=\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "unknown") bundle=\(Bundle.main.bundleIdentifier ?? "nil") path=\(Bundle.main.bundleURL.path) macOS=\(ProcessInfo.processInfo.operatingSystemVersionString) accessibility=\(AXIsProcessTrusted()) screens=\(NSScreen.screens.count)")
+        Diagnostics.log("START version=\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "unknown") build=\(Bundle.main.infoDictionary?["CFBundleVersion"] ?? "unknown") bundle=\(Bundle.main.bundleIdentifier ?? "nil") path=\(Bundle.main.bundleURL.path) macOS=\(ProcessInfo.processInfo.operatingSystemVersionString) accessibility=\(AXIsProcessTrusted()) screens=\(NSScreen.screens.count)")
         if !NSApp.setActivationPolicy(dockVisibility.preferred ? .regular : .accessory) {
             _ = NSApp.setActivationPolicy(.regular)
         }
@@ -177,6 +185,9 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         MendDisplayBrightness.shared.restoreEnabled()
         MendAudioMixer.shared.$enabled.dropFirst().sink { [weak self] _ in
             Task { @MainActor in self?.refreshModuleStates() }
+        }.store(in: &moduleObservers)
+        MendAudioMixer.shared.$showMenuBarIcon.dropFirst().sink { [weak self] _ in
+            Task { @MainActor in self?.updateAudioStatusItem() }
         }.store(in: &moduleObservers)
         MendDisplayBrightness.shared.$enabled.dropFirst().sink { [weak self] _ in
             Task { @MainActor in self?.refreshModuleStates() }
@@ -254,6 +265,9 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         if featureEnabled(.mouse) { mouse.start() }
         if featureEnabled(.snapping) { windowSnap.start(); workspaceStore.startDisplayObservation() }
         updateMenu()
+        if MendOnboardingState.shouldPresent(completedVersion: moduleDefaults.integer(forKey: MendOnboardingState.versionKey)) {
+            DispatchQueue.main.async { [weak self] in self?.openOnboarding() }
+        }
     }
 
     private func updateInputPause() {
@@ -338,6 +352,7 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         menu.delegate = self
         topMenu = menu
         add("Settings…", #selector(openSettingsHub), to: menu, target: self, key: ",")
+        add("Get Started…", #selector(openOnboarding), to: menu, target: self)
         menu.addItem(.separator())
         let quick = NSMenuItem(title: "QUICK ACTIONS", action: nil, keyEquivalent: "")
         quick.isEnabled = false; menu.addItem(quick)
@@ -358,6 +373,8 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         let audioItem = NSMenuItem(title: "Audio Mixer", action: nil, keyEquivalent: "")
         let audioMenu = NSMenu(); audioMenu.delegate = self
         let audioViewItem = NSMenuItem(title: "App volumes", action: nil, keyEquivalent: "")
+        let audioOutputItem = makeAudioOutputMenuItem()
+        audioMenu.addItem(audioOutputItem); audioQuickOutputItem = audioOutputItem
         audioMenu.addItem(audioViewItem); audioQuickMenu = audioMenu; audioQuickItem = audioViewItem
         audioItem.submenu = audioMenu; menu.addItem(audioItem); quickActionItems.append((.audioMixer, audioItem))
         let brightnessItem = NSMenuItem(title: "Display Brightness", action: nil, keyEquivalent: "")
@@ -478,6 +495,88 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         }
     }
 
+    private func updateAudioStatusItem() {
+        let mixer = MendAudioMixer.shared
+        if mixer.enabled && mixer.showMenuBarIcon {
+            guard audioStatusItem == nil else { return }
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            let icon = NSImage(systemSymbolName: "speaker.wave.2", accessibilityDescription: "Audio Mixer")
+            icon?.isTemplate = true
+            item.button?.image = icon
+            item.button?.toolTip = "Mend · Audio Mixer"
+            let menu = NSMenu(); menu.delegate = self
+            let row = NSMenuItem(title: "Audio Mixer", action: nil, keyEquivalent: "")
+            let outputItem = makeAudioOutputMenuItem()
+            menu.addItem(outputItem); audioStatusOutputItem = outputItem
+            menu.addItem(row)
+            menu.addItem(.separator())
+            let settings = NSMenuItem(title: "Audio Mixer Settings…", action: #selector(openAudioSettings), keyEquivalent: "")
+            settings.target = self; menu.addItem(settings)
+            audioStatusMenu = menu; audioStatusMenuItem = row
+            item.menu = menu; audioStatusItem = item
+        } else if let item = audioStatusItem {
+            audioStatusMenuItem?.view = nil
+            if audioStatusPrewarmed { audioStatusPrewarmed = false; mixer.hideDetails() }
+            item.menu = nil
+            NSStatusBar.system.removeStatusItem(item)
+            audioStatusItem = nil; audioStatusMenu = nil; audioStatusMenuItem = nil; audioStatusOutputItem = nil
+        }
+    }
+
+    // A native NSMenu submenu owns its own tracking loop. SwiftUI Picker
+    // inside NSMenuItem.view cannot reliably open its nested menu on macOS.
+    private func makeAudioOutputMenuItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Output Device", action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: "Output Device")
+        submenu.delegate = self
+        item.submenu = submenu
+        refreshAudioOutputMenuItem(item)
+        return item
+    }
+    private func refreshAudioOutputMenuItem(_ item: NSMenuItem) {
+        let mixer = MendAudioMixer.shared
+        let currentName = mixer.devices.first(where: { $0.id == mixer.currentOutput })?.name
+        let name = currentName.map { $0.count > 40 ? String($0.prefix(39)) + "…" : $0 }
+        item.title = name.map { "Output: " + $0 } ?? "Output Device"
+        item.toolTip = currentName
+        guard let submenu = item.submenu else { return }
+        submenu.removeAllItems()
+        if !mixer.enabled || mixer.devices.isEmpty {
+            let unavailable = NSMenuItem(title: "No output devices available", action: nil, keyEquivalent: "")
+            unavailable.isEnabled = false
+            submenu.addItem(unavailable)
+            return
+        }
+        for device in mixer.devices {
+            let choice = NSMenuItem(title: device.name, action: #selector(selectAudioOutputFromMenu(_:)), keyEquivalent: "")
+            choice.target = self
+            choice.representedObject = NSNumber(value: device.id)
+            choice.state = device.id == mixer.currentOutput ? .on : .off
+            submenu.addItem(choice)
+        }
+    }
+    @objc private func selectAudioOutputFromMenu(_ sender: NSMenuItem) {
+        let mixer = MendAudioMixer.shared
+        guard mixer.enabled, let id = (sender.representedObject as? NSNumber)?.uint32Value,
+              mixer.devices.contains(where: { $0.id == id }), id != mixer.currentOutput else { return }
+        mixer.selectOutput(id)
+    }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        // Refresh on opening the device submenu, including devices added while
+        // the parent menu was already tracking. No timer or extra subscription.
+        if let item = audioQuickOutputItem, menu === item.submenu { refreshAudioOutputMenuItem(item) }
+        if let item = audioStatusOutputItem, menu === item.submenu { refreshAudioOutputMenuItem(item) }
+    }
+
+    private func makeAudioQuickView() -> NSView {
+        let view = NSHostingView(rootView: MendAudioMixerQuickView())
+        view.frame = NSRect(x: 0, y: 0, width: 310, height: 110)
+        view.layoutSubtreeIfNeeded()
+        let measured = view.fittingSize.height
+        view.frame.size.height = measured.isFinite ? min(345, max(90, ceil(measured))) : 110
+        return view
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         if menu === topMenu {
             updateMenu()
@@ -488,9 +587,16 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         }
         if menu === focusQuickMenu, featureEnabled(.focus) { focusQuickItem?.view = oneThing.makeQuickMenuEditor() }
         if menu === audioQuickMenu, featureEnabled(.audioMixer) {
-            let view = NSHostingView(rootView: MendAudioMixerQuickView())
-            view.frame = NSRect(x: 0, y: 0, width: 310, height: 375)
-            audioQuickItem?.view = view
+            if let item = audioQuickOutputItem { refreshAudioOutputMenuItem(item) }
+            audioQuickItem?.view = makeAudioQuickView()
+        }
+        if menu === audioStatusMenu, featureEnabled(.audioMixer) {
+            if !audioStatusPrewarmed {
+                audioStatusPrewarmed = true
+                MendAudioMixer.shared.showDetails()
+            }
+            if let item = audioStatusOutputItem { refreshAudioOutputMenuItem(item) }
+            audioStatusMenuItem?.view = makeAudioQuickView()
         }
         if menu === brightnessQuickMenu, featureEnabled(.brightness) {
             let view = NSHostingView(rootView: MendDisplayBrightnessQuickView())
@@ -511,6 +617,13 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         }
         if menu === focusQuickMenu { focusQuickItem?.view = nil }
         if menu === audioQuickMenu { audioQuickItem?.view = nil }
+        if menu === audioStatusMenu {
+            audioStatusMenuItem?.view = nil
+            if audioStatusPrewarmed {
+                audioStatusPrewarmed = false
+                MendAudioMixer.shared.hideDetails()
+            }
+        }
         if menu === brightnessQuickMenu { brightnessQuickItem?.view = nil }
         if menu === monitorDetailsMenu {
             systemMonitor.setDetailsVisible(false)
@@ -586,6 +699,7 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
 
     private func configureSettingsHub() {
         hub.setModuleEnabled = { [weak self] feature, value in self?.setFeatureEnabled(feature, value) }
+        hub.showOnboarding = { [weak self] in self?.openOnboarding() }
         hub.$selectedFeature.removeDuplicates().sink { [weak self] feature in
             Task { @MainActor in
                 guard let self else { return }
@@ -639,6 +753,141 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
                          priority: oneThing.text))
     }
 
+    private func onboardingOptions() -> [MendSetupToggle] {
+        var result: [MendSetupToggle] = []
+        for module in HairlineModule.available {
+            result.append(.init(id: "hairline."+module.rawValue, feature: .hairline, title: module.title,
+                read: { [weak self] in self?.hairlineSettings.layout.enabled.contains(module) ?? false },
+                apply: { [weak self] value in
+                    guard let self else { return }
+                    var layout = self.hairlineSettings.layout
+                    layout.set(module, enabled: value)
+                    self.hairlineSettings.layout = layout
+                }))
+        }
+        result += [
+            .init(id: "hairline.hover", feature: .hairline, title: "Open on hover",
+                  read: { [weak self] in self?.hairlineSettings.interaction.hover ?? false },
+                  apply: { [weak self] value in self?.hairlineSettings.interaction.hover = value }),
+            .init(id: "radiaal.outer", feature: .radiaal, title: "Outer ring",
+                  read: { [weak self] in self?.launcher.onboardingSecondLayer ?? false },
+                  apply: { [weak self] in self?.launcher.setOnboardingSecondLayer($0) }),
+            .init(id: "radiaal.labels", feature: .radiaal, title: "Show labels",
+                  read: { [weak self] in self?.launcher.onboardingLabels ?? false },
+                  apply: { [weak self] in self?.launcher.setOnboardingLabels($0) }),
+            .init(id: "dock.clickMinimize", feature: .dock, title: "Click to minimize",
+                  read: { [weak self] in self?.dockWindows.onboardingPreviewOptions.clickActiveToMinimize ?? false },
+                  apply: { [weak self] value in self?.dockWindows.updateOnboardingPreview { $0.clickActiveToMinimize = value } }),
+            .init(id: "dock.media", feature: .dock, title: "Media controls",
+                  read: { [weak self] in self?.dockWindows.onboardingPreviewOptions.showMediaControls ?? true },
+                  apply: { [weak self] value in self?.dockWindows.updateOnboardingPreview { $0.showMediaControls = value } }),
+            .init(id: "dock.thumbnails", feature: .dock, title: "Window thumbnails",
+                  read: { [weak self] in self?.dockWindows.onboardingPreviewOptions.showThumbnails ?? false },
+                  apply: { [weak self] value in self?.dockWindows.updateOnboardingPreview { $0.showThumbnails = value } }),
+            .init(id: "extended.autoHide", feature: .extendedDock, title: "Auto-hide",
+                  read: { [weak self] in self?.extendedDock.settingsConfiguration.autoHide ?? false },
+                  apply: { [weak self] value in
+                      guard let self else { return }; var p = self.extendedDock.settingsConfiguration
+                      p.autoHide = value; self.extendedDock.applySettings(p)
+                  }),
+            .init(id: "extended.magnify", feature: .extendedDock, title: "Magnification",
+                  read: { [weak self] in self?.extendedDock.settingsConfiguration.magnificationEnabled ?? true },
+                  apply: { [weak self] value in
+                      guard let self else { return }; var p = self.extendedDock.settingsConfiguration
+                      p.magnificationEnabled = value; self.extendedDock.applySettings(p)
+                  }),
+            .init(id: "snap.assist", feature: .snapping, title: "Suggest next window",
+                  read: { [weak self] in self?.windowSnap.settings.snapAssist ?? false },
+                  apply: { [weak self] value in
+                      guard let self else { return }; var p = self.windowSnap.settings
+                      p.snapAssist = value; self.windowSnap.updateSettings(p)
+                  }),
+            .init(id: "snap.resize", feature: .snapping, title: "Resize together",
+                  read: { [weak self] in self?.windowSnap.settings.synchronizedResize ?? false },
+                  apply: { [weak self] value in
+                      guard let self else { return }; var p = self.windowSnap.settings
+                      p.synchronizedResize = value; self.windowSnap.updateSettings(p)
+                  }),
+            .init(id: "pulse.status", feature: .monitor, title: "Show in menu bar",
+                  read: { [weak self] in self?.systemMonitor.preferences.statusVisible ?? false },
+                  apply: { [weak self] value in self?.systemMonitor.updatePreferences { $0.statusVisible = value } }),
+            .init(id: "pulse.graph", feature: .monitor, title: "Mini graph",
+                  read: { [weak self] in self?.systemMonitor.preferences.display == .graph },
+                  apply: { [weak self] value in self?.systemMonitor.updatePreferences { $0.display = value ? .graph : .text } }),
+            .init(id: "audio.status", feature: .audioMixer, title: "Show in menu bar",
+                  read: { MendAudioMixer.shared.showMenuBarIcon },
+                  apply: { MendAudioMixer.shared.setMenuBarIcon($0) }),
+            .init(id: "launchgrid.favorites", feature: .launchpad, title: "Show favorites",
+                  read: { [weak self] in self?.classicLaunchpad.onboardingOptions.showFavorites ?? false },
+                  apply: { [weak self] value in self?.classicLaunchpad.updateOnboardingOptions { $0.showFavorites = value } }),
+            .init(id: "launchgrid.recents", feature: .launchpad, title: "Show recent apps",
+                  read: { [weak self] in self?.classicLaunchpad.onboardingOptions.showRecents ?? false },
+                  apply: { [weak self] value in self?.classicLaunchpad.updateOnboardingOptions { $0.showRecents = value } }),
+            .init(id: "mouse.horizontal", feature: .mouse, title: "Horizontal scroll",
+                  read: { [weak self] in self?.mouse.preferences.horizontalScroll ?? false },
+                  apply: { [weak self] value in
+                      guard let self else { return }; var p = self.mouse.preferences
+                      p.horizontalScroll = value; self.mouse.updatePreferences(p)
+                  }),
+            .init(id: "mouse.spaces", feature: .mouse, title: "Space gestures",
+                  read: { [weak self] in self?.mouse.preferences.spaceGestures ?? false },
+                  apply: { [weak self] value in
+                      guard let self else { return }; var p = self.mouse.preferences
+                      p.spaceGestures = value; self.mouse.updatePreferences(p)
+                  }),
+            .init(id: "edge.labels", feature: .edge, title: "Show labels",
+                  read: { [weak self] in self?.desktop.settings.lateral.options.showLabels ?? false },
+                  apply: { [weak self] value in self?.desktop.settings.lateral.update { $0.showLabels = value } }),
+            .init(id: "edge.fullscreen", feature: .edge, title: "Hide in fullscreen",
+                  read: { [weak self] in self?.desktop.settings.lateral.options.hideFullscreen ?? true },
+                  apply: { [weak self] value in self?.desktop.settings.lateral.update { $0.hideFullscreen = value } }),
+            .init(id: "awake.power", feature: .awake, title: "Only on external power",
+                  read: { [weak self] in self?.keepAwake.preferences.onlyOnPower ?? false },
+                  apply: { [weak self] value in self?.keepAwake.updatePreferences { $0.onlyOnPower = value } }),
+            .init(id: "awake.display", feature: .awake, title: "Keep display awake too",
+                  read: { [weak self] in self?.keepAwake.preferences.mode == .display },
+                  apply: { [weak self] value in self?.keepAwake.updatePreferences { $0.mode = value ? .display : .system } }),
+            .init(id: "focus.visible", feature: .focus, title: "Show priority in menu bar",
+                  read: { [weak self] in self?.oneThing.visible ?? true },
+                  apply: { [weak self] value in self?.oneThing.setVisible(value) }),
+            .init(id: "mend.dockIcon", feature: nil, title: "Show Mend in Dock",
+                  read: { [weak self] in self?.hub.dockIconVisible ?? true },
+                  apply: { [weak self] in self?.setDockIconVisible($0) })
+        ]
+        return result
+    }
+
+    @objc private func openOnboarding() {
+        refreshModuleStates()
+        if let window = onboardingWindow {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 680),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.title = "Mend — Get Started"
+        window.delegate = self
+        window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 700, height: 590)
+        window.contentView = NSHostingView(rootView: MendOnboardingView(model: hub, quickOptions: onboardingOptions(),
+            openAccessibility: { [weak self] in self?.mouse.openAccessibilitySettings() },
+            requestThumbnails: { [weak self] in self?.dockWindows.requestCaptureAccess() },
+            finish: { [weak self] settings in
+                guard let self else { return }
+                self.onboardingWindow?.close()
+                if settings { self.openSettingsHub() }
+            }, configure: { [weak self] feature in
+                guard let self else { return }
+                self.hub.selectedFeature = feature == .extendedDock ? .dock : feature
+                self.openSettingsHub()
+            }))
+        onboardingWindow = window
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     @objc private func openSettingsHub() {
         updateDockIconNotice()
         if settingsHubWindow == nil {
@@ -661,11 +910,15 @@ private final class MendApp: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if window === settingsHubWindow { systemMonitor.setDetailsVisible(false, consumer: "settings") }
+        if window === onboardingWindow {
+            moduleDefaults.set(MendOnboardingState.version, forKey: MendOnboardingState.versionKey)
+        }
         // Settings persist automatically in their stores. Release hidden SwiftUI
         // hosts rather than retaining their graphs, images and subscriptions forever.
         DispatchQueue.main.async { [weak self, weak window] in
             guard let self, let window, !window.isVisible else { return }
-            if window === self.settingsHubWindow { self.settingsHubWindow = nil }
+            if window === self.onboardingWindow { self.onboardingWindow = nil }
+            else if window === self.settingsHubWindow { self.settingsHubWindow = nil }
             else if window === self.hairlineSettingsWindow { self.hairlineSettingsWindow = nil }
             else if window === self.mouseSettingsWindow { self.mouseSettingsWindow = nil }
             else if window === self.snappingSettingsWindow { self.snappingSettingsWindow = nil }

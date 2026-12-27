@@ -43,7 +43,7 @@ import Foundation
         let report = try scanner.scan(app)
         func path(_ url: URL) -> String { let p = url.path; return p.hasPrefix("/private/var/") ? String(p.dropFirst("/private".count)) : p }
         let paths = Set(report.candidates.map { path($0.url) })
-
+        
         precondition(paths.contains(path(app)) && paths.contains(path(cache)) && paths.contains(path(prefs)) && paths.contains(path(support)) && paths.contains(path(validJob)))
         precondition(!paths.contains(path(other)) && !paths.contains(path(group)) && !paths.contains(path(symlink)) && !paths.contains(path(fakeJob)))
         precondition(!report.candidates.contains(where: { $0.category == .container }))
@@ -170,3 +170,4 @@ import Foundation
         print("Mend Uninstaller: selected-app discovery, exact names/IDs, Electron and sandbox caches, helper and sibling protection, overlapping rows, verified synthetic Trash PASS")
     }
 }
+

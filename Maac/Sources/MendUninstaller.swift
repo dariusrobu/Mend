@@ -277,3 +277,4 @@ private struct MendUninstallerReview: View {
         }
     }
 }
+

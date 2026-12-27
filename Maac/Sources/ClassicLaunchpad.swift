@@ -67,6 +67,10 @@ final class ClassicLaunchpadController: NSObject, NSWindowDelegate {
     private var cornerActive = false
     private var lastCorner: LaunchpadCorner?
     private let store = LaunchpadStore()
+    var onboardingOptions: LaunchpadOptions { store.options }
+    func updateOnboardingOptions(_ edit: (inout LaunchpadOptions) -> Void) {
+        var next = store.options; edit(&next); store.options = next
+    }
     private var appIndexObserver: NSObjectProtocol?
     private var appRefreshWork: DispatchWorkItem?
     private var active = false
@@ -884,3 +888,4 @@ private struct ClassicLaunchpadView: View {
         }
     }
 }
+

@@ -531,7 +531,7 @@ import SwiftUI
     private func settingsView()->ExtendedDockSettings{
         ExtendedDockSettings(options:options,displays:NSScreen.screens.map{(screenID($0),$0.localizedName)},onChange:{[weak self] in self?.apply($0)},add:{[weak self] completion in self?.browseItems(completion:completion)},eligible:{[weak self] paths in self?.eligiblePaths(paths) ?? []})
     }
-    @objc func openSettings(){if settings==nil {let w=NSWindow(contentRect:CGRect(x:0,y:0,width:530,height:650),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false);w.title="Extended Dock";w.delegate=self;w.isReleasedWhenClosed=false;w.center();settings=w};settings?.contentView=NSHostingView(rootView:settingsView());settings?.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)}
+    @objc func openSettings(){if settings==nil {let w=NSWindow(contentRect:CGRect(x:0,y:0,width:530,height:650),styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false);w.title="Extended Dock";w.delegate=self;w.isReleasedWhenClosed=false;w.center();settings=w};settings?.contentView=NSHostingView(rootView:settingsView());settings?.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)} 
     func windowWillClose(_ notification:Notification){
         guard let window=notification.object as? NSWindow,settings===window else{return}
         settings=nil

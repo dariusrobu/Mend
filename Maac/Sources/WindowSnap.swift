@@ -228,6 +228,7 @@ struct SnapWindowSnapshot: Equatable {
     let layer: Int
     let alpha: Double
     let onScreen: Bool
+    var systemCursor = false
 
     var visible: Bool {
         onScreen && alpha.isFinite && alpha > 0.01 && id != kCGNullWindowID && pid > 0 &&
@@ -238,14 +239,56 @@ struct SnapWindowSnapshot: Equatable {
     }
 }
 
+/// Immutable Quartz-coordinate display geometry, prepared on the main thread.
+struct SnapCaptureDisplay {
+    let bounds: CGRect
+    let workArea: CGRect
+
+    init(bounds: CGRect, workArea: CGRect) {
+        self.bounds = bounds; self.workArea = workArea
+    }
+    init(frame: CGRect, visibleFrame: CGRect, top: CGFloat) {
+        bounds = CGRect(x: frame.minX, y: top - frame.maxY, width: frame.width, height: frame.height)
+        workArea = CGRect(x: visibleFrame.minX, y: top - visibleFrame.maxY,
+                          width: visibleFrame.width, height: visibleFrame.height)
+    }
+}
+
 enum SnapWindowLookupGeometry {
-    /// Quartz returns the onscreen list front to back. IMPORTANT: do not skip
-    /// over a visible Mend window or a system popup to the foreign window behind
-    /// it, even if the foreground window itself is not a snapping target.
-    static func candidate<S:Sequence>(at point:CGPoint,frontToBack windows:S,ownPID:pid_t)->SnapWindowSnapshot? where S.Element==SnapWindowSnapshot {
-        guard let window = windows.first(where: { $0.visible && $0.bounds.contains(point) }),
-              window.pid != ownPID, window.layer == 0 else { return nil }
-        return window
+    private static let dockBackingLayer = Int(CGWindowLevelForKey(.dockWindow))
+    private static let cursorLayer = Int(CGWindowLevelForKey(.cursorWindow))
+
+    /// macOS can publish a full-display Dock backing surface with alpha=1,
+    /// even while it accepts no clicks in the usable desktop. Ignore ONLY that
+    /// exact surface from the real Dock process and only inside the work area.
+    /// A real Dock strip, Mission Control/system popup, Mend panel, or unrelated
+    /// window still blocks lookup. Actual AX movement is validated later.
+    static func candidate<S:Sequence>(
+        at point: CGPoint, frontToBack windows: S, ownPID: pid_t,
+        displays: [SnapCaptureDisplay] = [],
+        isDockProcess: (pid_t) -> Bool = { _ in false },
+        diagnostic: ((String) -> Void)? = nil
+    ) -> SnapWindowSnapshot? where S.Element == SnapWindowSnapshot {
+        var skipped = 0, cursorSkipped = 0
+        for window in windows where window.visible && window.bounds.contains(point) {
+            // WindowServer publishes hardware cursor sprites as opaque windows.
+            // They cannot receive clicks; skipping them is not skipping popups.
+            if window.pid != ownPID, window.layer == cursorLayer, window.systemCursor,
+               window.bounds.width <= 256, window.bounds.height <= 256 { cursorSkipped += 1; continue }
+            if window.pid != ownPID, window.layer == dockBackingLayer,
+               displays.contains(where: {
+                   $0.workArea.contains(point) &&
+                   abs($0.bounds.minX - window.bounds.minX) <= 1 &&
+                   abs($0.bounds.minY - window.bounds.minY) <= 1 &&
+                   abs($0.bounds.width - window.bounds.width) <= 1 &&
+                   abs($0.bounds.height - window.bounds.height) <= 1
+               }), isDockProcess(window.pid) { skipped += 1; continue }
+            let eligible = window.pid != ownPID && window.layer == 0
+            diagnostic?("candidate=\(eligible ? "yes" : "blocked") layer=\(window.layer) own=\(window.pid == ownPID) dockBackingSkipped=\(skipped) cursorSkipped=\(cursorSkipped)")
+            return eligible ? window : nil
+        }
+        diagnostic?("candidate=none dockBackingSkipped=\(skipped) cursorSkipped=\(cursorSkipped)")
+        return nil
     }
     static func current(for original: SnapWindowSnapshot, in windows: [SnapWindowSnapshot], ownPID: pid_t) -> SnapWindowSnapshot? {
         windows.first { $0.id == original.id && $0.pid == original.pid && $0.pid != ownPID && $0.visible && $0.layer == 0 }
@@ -260,6 +303,17 @@ enum SnapWindowLookupGeometry {
     static func shouldResolve(start: CGPoint, point: CGPoint) -> Bool {
         hypot(point.x - start.x, point.y - start.y) >= 16
     }
+    // Physical display edges may lie outside the visible work area (Dock,
+    // menu bar). For an assigned layout, project only edge hits onto that area.
+    static func layoutEdgePoint(_ point: CGPoint, visibleFrame: CGRect) -> CGPoint {
+        guard visibleFrame.width > 2, visibleFrame.height > 2 else { return point }
+        return CGPoint(x: min(max(point.x, visibleFrame.minX + 0.5), visibleFrame.maxX - 0.5),
+                       y: min(max(point.y, visibleFrame.minY + 0.5), visibleFrame.maxY - 0.5))
+    }
+    static func movedWithoutResizing(before: CGRect, after: CGRect) -> Bool {
+        hypot(after.minX - before.minX, after.minY - before.minY) >= 8 &&
+            abs(after.width - before.width) <= 4 && abs(after.height - before.height) <= 4
+    }
     static func shouldProbePosition(point:CGPoint,screenFrame:CGRect?,activation:SnapActivation,
                                     modifierHeld:Bool,existingOverlay:Bool)->Bool {
         if existingOverlay{return true}
@@ -271,7 +325,7 @@ enum SnapWindowLookupGeometry {
 
 /// Geometry only; independent of Accessibility and Screen Recording. Never
 /// read window contents, ask AX to hit-test a point, or inspect a local view.
-private enum SnapQuartzWindows {
+enum SnapQuartzWindows {
     static let ownPID = ProcessInfo.processInfo.processIdentifier
     private static func snapshot(_ row:[String:Any], options:CGWindowListOption)->SnapWindowSnapshot? {
         guard let windowID=(row[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
@@ -281,17 +335,22 @@ private enum SnapQuartzWindows {
               let rect=CGRect(dictionaryRepresentation:bounds as CFDictionary) else{return nil}
         return SnapWindowSnapshot(id:windowID,pid:pid,bounds:rect,layer:layer,
             alpha:(row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1,
-            onScreen:(row[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? options.contains(.optionOnScreenOnly))
+            onScreen:(row[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? options.contains(.optionOnScreenOnly),
+            systemCursor:layer == Int(CGWindowLevelForKey(.cursorWindow)) && (row[kCGWindowOwnerName as String] as? String) == "Window Server")
     }
     static func snapshots(options: CGWindowListOption, relativeTo id: CGWindowID) -> [SnapWindowSnapshot] {
         guard let info=CGWindowListCopyWindowInfo(options,id) as? [[String:Any]] else{return []}
         return info.compactMap{snapshot($0,options:options)}
     }
-    static func candidate(at point: CGPoint) -> SnapWindowSnapshot? {
+    static func candidate(at point: CGPoint, displays: [SnapCaptureDisplay], diagnostic: ((String) -> Void)? = nil) -> SnapWindowSnapshot? {
         let options:CGWindowListOption=[.optionOnScreenOnly,.excludeDesktopElements]
-        guard let info=CGWindowListCopyWindowInfo(options,kCGNullWindowID) as? [[String:Any]] else{return nil}
-        // Never skip an obstructing system/Mend window; identical selection.
-        return SnapWindowLookupGeometry.candidate(at:point,frontToBack:info.lazy.compactMap{snapshot($0,options:options)},ownPID:ownPID)
+        guard let info=CGWindowListCopyWindowInfo(options,kCGNullWindowID) as? [[String:Any]] else{diagnostic?("Quartz list unavailable");return nil}
+        // Bundle identity is checked only if a potential full-screen Dock backing
+        // surface was encountered. No polling, AX hit-test, or app enumeration.
+        return SnapWindowLookupGeometry.candidate(at:point,
+            frontToBack:info.lazy.compactMap{snapshot($0,options:options)},
+            ownPID:ownPID, displays:displays,
+            isDockProcess:{ NSRunningApplication(processIdentifier:$0)?.bundleIdentifier == "com.apple.dock" }, diagnostic:diagnostic)
     }
     static func current(for original: SnapWindowSnapshot) -> SnapWindowSnapshot? {
         SnapWindowLookupGeometry.current(for: original, in: snapshots(options: .optionIncludingWindow, relativeTo: original.id), ownPID: ownPID)
@@ -341,29 +400,44 @@ private enum SnapAX {
     /// A window may have moved or resized since mouseDown, so refresh its bounds
     /// before and after bounded AX enumeration. Ambiguity fails closed; do not
     /// guess a window from the current pointer or use system-wide AX hit-testing.
-    static func resolve(_ original: SnapWindowSnapshot, top: CGFloat, stillCurrent: () -> Bool) -> SnapWindowRecord? {
-        guard original.pid > 0, original.pid != SnapQuartzWindows.ownPID, stillCurrent(),
-              let current = SnapQuartzWindows.current(for: original) else { return nil }
+    static func resolve(_ original: SnapWindowSnapshot, top: CGFloat, diagnostic: ((String) -> Void)? = nil, stillCurrent: () -> Bool) -> SnapWindowRecord? {
+        guard original.pid > 0, original.pid != SnapQuartzWindows.ownPID, stillCurrent() else {
+            diagnostic?("invalid owner or stale gesture"); return nil
+        }
+        guard let current = SnapQuartzWindows.current(for: original) else {
+            diagnostic?("original Quartz window unavailable"); return nil
+        }
         let app = AXUIElementCreateApplication(original.pid)
         prepare(app)
-        guard stillCurrent(), let windows = attribute(app, kAXWindowsAttribute as String) as? [AXUIElement],
-              !windows.isEmpty, windows.count <= 30 else { return nil }
+        guard stillCurrent(), let windows = attribute(app, kAXWindowsAttribute as String) as? [AXUIElement] else {
+            diagnostic?("AXWindows unavailable or stale gesture"); return nil
+        }
+        guard !windows.isEmpty, windows.count <= 30 else {
+            diagnostic?("AX window count=\(windows.count) outside bounds"); return nil
+        }
         let deadline = ProcessInfo.processInfo.systemUptime + 0.45
         var elements: [AXUIElement] = [], frames: [CGRect] = []
         for window in windows {
-            guard stillCurrent(), ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-            guard foreign(window) else { return nil }
+            guard stillCurrent(), ProcessInfo.processInfo.systemUptime < deadline else {
+                diagnostic?("AX geometry enumeration deadline/cancelled frames=\(frames.count)/\(windows.count)"); return nil
+            }
+            guard foreign(window) else { diagnostic?("AX foreign owner mismatch"); return nil }
             prepare(window)
             if let rect = frame(window, top: top) { elements.append(window); frames.append(rect) }
         }
-        guard stillCurrent(), let refreshed = SnapQuartzWindows.current(for: original) else { return nil }
+        guard stillCurrent(), let refreshed = SnapQuartzWindows.current(for: original) else {
+            diagnostic?("Quartz refresh unavailable or stale"); return nil
+        }
         let geometry = [current.appKitFrame(top: top), refreshed.appKitFrame(top: top)]
         let matches = SnapWindowLookupGeometry.matchingIndices(frames: frames, against: geometry)
         var eligible: [AXUIElement] = []
         for index in matches {
-            guard stillCurrent(), ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            guard stillCurrent(), ProcessInfo.processInfo.systemUptime < deadline else {
+                diagnostic?("AX eligibility deadline/cancelled"); return nil
+            }
             if isEligible(elements[index]) { eligible.append(elements[index]) }
         }
+        diagnostic?("AX windows=\(windows.count) frames=\(frames.count) matches=\(matches.count) eligible=\(eligible.count) current=\(stillCurrent())")
         guard eligible.count == 1, stillCurrent() else { return nil }
         return SnapWindowRecord(element: eligible[0], frame: original.appKitFrame(top: top), title: "")
     }
@@ -404,6 +478,7 @@ private enum SnapAX {
         }
         let move = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, positionValue)
         let resize = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
+        Diagnostics.log("SNAPTRACE AX place moveStatus=\(move.rawValue) resizeStatus=\(resize.rawValue)")
         if move == .success && resize == .success { return true }
         return false
     }
@@ -434,6 +509,7 @@ final class WindowSnapController: NSObject {
     private var screenObserver:NSObjectProtocol?
     private var spaceObserver:NSObjectProtocol?
     private var displayScreens:[NSScreen]=[]
+    private var captureDisplays:[SnapCaptureDisplay]=[]
     private var displayIDs:[ObjectIdentifier:String]=[:]
     private var primaryTop:CGFloat=0
     private var shortcutHandler: EventHandlerRef?
@@ -522,6 +598,25 @@ final class WindowSnapController: NSObject {
               MendShortcutRegistry.shared.notifyKeyedActivation(owner: .windowSnap, chord: chord(shortcut)) else { return }
         performAction(shortcut.action)
     }
+    // B49: retain bounded gesture diagnostics, without the extra event taps,
+    // global AppKit monitor or periodic summary timers used by B48.
+    private var traceActive = false
+    private var traceToken: UInt64 = 0
+    private var captureReason = "not started"
+    private var gestureDragEvents = 0
+    private var positionResult = "not probed"
+    private func startTrace() {
+        stopTrace()
+        traceActive = true; traceToken &+= 1
+        let token = traceToken
+        Diagnostics.log("SNAPTRACE start AX=\(AXIsProcessTrusted()) listenAccess=\(CGPreflightListenEventAccess()) activation=\(settings.activation.rawValue) screens=\(displayScreens.map{$0.frame}) workAreas=\(displayScreens.map{$0.visibleFrame})")
+        DispatchQueue.main.asyncAfter(deadline:.now()+180){[weak self] in
+            guard let self, self.traceToken == token else { return }
+            self.stopTrace()
+        }
+    }
+    private func stopTrace() { traceActive=false;traceToken &+= 1 }
+
     private var drag: Drag?
     private var mouseDown = false
     private var generation: UInt64 = 0
@@ -590,8 +685,10 @@ final class WindowSnapController: NSObject {
         CFRunLoopAddSource(CFRunLoopGetMain(), newSource, .commonModes)
         CGEvent.tapEnable(tap: newTap, enable: true)
         Diagnostics.log("SNAP listening")
+        startTrace()
     }
     func stop() {
+        stopTrace()
         clear(); dismissAssist(); unregisterShortcuts()
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
@@ -600,7 +697,7 @@ final class WindowSnapController: NSObject {
         if let shortcutHandler{RemoveEventHandler(shortcutHandler);self.shortcutHandler=nil}
         if let screenObserver{NotificationCenter.default.removeObserver(screenObserver);self.screenObserver=nil}
         if let spaceObserver{NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver);self.spaceObserver=nil}
-        displayScreens=[];displayIDs=[:];primaryTop=0
+        displayScreens=[];captureDisplays=[];displayIDs=[:];primaryTop=0
         // Explicit teardown of the on-demand overlay panels. Close after the
         // current event callback, so no SwiftUI/AppKit view is torn down mid-click.
         let retiring=[preview as NSPanel?,selector as NSPanel?,layoutOverlay as NSPanel?].compactMap{$0}
@@ -620,6 +717,7 @@ final class WindowSnapController: NSObject {
     private func refreshDisplayTopology(){
         displayScreens=NSScreen.screens
         primaryTop=displayScreens.first?.frame.maxY ?? 0
+        captureDisplays=displayScreens.map { SnapCaptureDisplay(frame:$0.frame, visibleFrame:$0.visibleFrame, top:primaryTop) }
         displayIDs=Dictionary(uniqueKeysWithValues:displayScreens.map{(ObjectIdentifier($0),SnapSettings.displayID($0))})
     }
     private var top: CGFloat { displayScreens.isEmpty ? (NSScreen.screens.first?.frame.maxY ?? 0):primaryTop }
@@ -632,6 +730,7 @@ final class WindowSnapController: NSObject {
     private func handle(_ type: CGEventType, event: CGEvent) {
         guard !pickerPaused else { return }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            Diagnostics.log("SNAPTRACE tail disabled type=\(type.rawValue)")
             clear()
             if let tap, AXIsProcessTrusted() { CGEvent.tapEnable(tap: tap, enable: true) }
             return
@@ -643,44 +742,88 @@ final class WindowSnapController: NSObject {
             clear()
             mouseDown = true
             let point = event.location
-            if let panel = assistPanel, panel.frame.contains(appKitPoint(point)) { return }
+            if let panel = assistPanel, panel.frame.contains(appKitPoint(point)) { captureReason="assist panel";return }
             dismissAssist()
             mouseDownPoint = point
-            let serial = generation, gate = self.gate
-            guard !captureBusy else { return }
-            captureBusy = true
+            let serial = generation, gate = self.gate, displays = captureDisplays
+            guard !captureBusy else { captureReason="capture worker busy";return }
+            captureBusy = true;captureReason="waiting for Quartz"
             // Capture immutable WindowServer metadata quickly on a separate
             // worker. A click must NEVER enter a local AppKit/AX hit test.
             captureQueue.async { [weak self] in
-                let snapshot = gate.allows(serial) ? SnapQuartzWindows.candidate(at: point) : nil
+                var reason="stale gesture before capture"
+                let snapshot = gate.allows(serial) ? SnapQuartzWindows.candidate(at: point, displays: displays, diagnostic:{reason=$0}) : nil
+                let resultReason=reason
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.captureBusy = false
-                    guard self.generation == serial, self.mouseDown, !self.pickerPaused, self.isEnabled,
-                          let snapshot else { return }
+                    guard self.generation == serial, self.mouseDown, !self.pickerPaused, self.isEnabled else { return }
+                    self.captureReason=resultReason
+                    guard let snapshot else { return }
                     // Confirm this is a regular, live foreign application on
                     // the UI thread, not a system dialog or Mend's own process.
-                    guard NSRunningApplication(processIdentifier: snapshot.pid)?.activationPolicy == .regular else { return }
+                    guard NSRunningApplication(processIdentifier: snapshot.pid)?.activationPolicy == .regular else {
+                        self.captureReason += " nonregular process";return
+                    }
                     self.capturedWindow = snapshot
                     self.probeIfNeeded()
                 }
             }
         case .leftMouseDragged:
+            if traceActive {
+                gestureDragEvents += 1
+                if gestureDragEvents==1 { Diagnostics.log("SNAPTRACE drag first gesture=\(generation) down=\(mouseDown) capture=\(captureReason)") }
+            }
             guard mouseDown else { return }
             pendingPoint = event.location; pendingFlags = event.flags
             probeIfNeeded()
         case .leftMouseUp:
-            let current=drag,target=selected,settings=self.settings
+            // Release may arrive before the last throttled AX probe. Recompute
+            // the target from the final pointer, then validate the exact dragged
+            // window on the worker; never snap a mere click or resize.
+            let current = drag, original = capturedWindow, settings = self.settings
+            let travelled = mouseDownPoint.map { SnapWindowLookupGeometry.shouldResolve(start: $0, point: event.location) } ?? false
+            let point = appKitPoint(event.location)
+            let relevant = mouseDown && travelled && selectionCouldBeRelevant(at: point, flags: event.flags)
+            if relevant, (current != nil || original != nil) {
+                select(at: point, flags: event.flags)
+            } else { clearSelection() }
+            let target = selected
+            if traceActive && (gestureDragEvents>0 || travelled) {
+                let screen=displayScreens.first(where:{$0.frame.contains(point)})
+                Diagnostics.log("SNAPTRACE release gesture=\(generation) dragEvents=\(gestureDragEvents) down=\(mouseDown) travelled=\(travelled) end=\(point) screen=\(String(describing:screen?.frame)) relevant=\(relevant) capture=\(captureReason) captured=\(original != nil) resolved=\(current != nil) attempts=\(lookupAttempts) position=\(positionResult) target=\(target != nil)")
+            }
+            if relevant {
+                Diagnostics.log("SNAP release captured=\(original != nil) resolved=\(current != nil) target=\(target != nil)")
+            }
             clear()
-            let serial=generation
-            guard let current else{return}
-            let top=self.top
-            let screenFrames=settings.synchronizedResize && target==nil ? displayScreens.map(\.visibleFrame):[]
-            let apps=settings.synchronizedResize && target==nil ? eligibleApps():[]
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-                guard let self, self.generation == serial, !self.pickerPaused, self.isEnabled else { return }
-                if let target { self.apply(current.record, to: target, origin: current.record.frame, serial: serial) }
-                else if settings.synchronizedResize { self.resizeNeighbors(current.record, top: top, screens: screenFrames, apps: apps, gap: CGFloat(settings.gap), serial: serial) }
+            let serial = generation, top = self.top, gate = self.gate
+            if let target, travelled, current != nil || original != nil {
+                queue.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                    guard gate.allows(serial) else { return }
+                    let record = current?.record ?? original.flatMap { SnapAX.resolve($0, top: top, diagnostic:{
+                        Diagnostics.log("SNAPTRACE release AX gesture=\(serial) \($0)")
+                    }) { gate.allows(serial) } }
+                    guard gate.allows(serial) else { return }
+                    guard let record else { Diagnostics.log("SNAP release rejected: AX window unresolved"); return }
+                    guard let finalFrame = SnapAX.frame(record.element, top: top) else {
+                        Diagnostics.log("SNAP release rejected: AX frame unavailable"); return
+                    }
+                    guard SnapWindowLookupGeometry.movedWithoutResizing(before: record.frame, after: finalFrame) else {
+                        Diagnostics.log("SNAP release rejected: no movement or window resized"); return
+                    }
+                    DispatchQueue.main.async {
+                        guard let self, self.generation == serial, self.isEnabled, !self.pickerPaused else { return }
+                        self.apply(record, to: target, origin: record.frame, serial: serial)
+                    }
+                }
+            } else if let current, settings.synchronizedResize {
+                let screenFrames = displayScreens.map(\.visibleFrame)
+                let apps = eligibleApps()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                    guard let self, self.generation == serial, !self.pickerPaused, self.isEnabled else { return }
+                    self.resizeNeighbors(current.record, top: top, screens: screenFrames, apps: apps, gap: CGFloat(settings.gap), serial: serial)
+                }
             }
         default: break
         }
@@ -693,9 +836,11 @@ final class WindowSnapController: NSObject {
         guard let drag else {
             guard !lookupBusy, lookupAttempts < 2, let original = capturedWindow else { return }
             lookupBusy = true; lookupAttempts += 1
-            let serial = generation, top = self.top, gate = self.gate
+            let serial = generation, top = self.top, gate = self.gate, attempt=lookupAttempts, tracing=traceActive
             queue.async { [weak self] in
-                let record = SnapAX.resolve(original, top: top) { gate.allows(serial) }
+                let record = SnapAX.resolve(original, top: top, diagnostic:tracing ? {
+                    Diagnostics.log("SNAPTRACE lookup gesture=\(serial) attempt=\(attempt) \($0)")
+                } : nil) { gate.allows(serial) }
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.lookupBusy = false
@@ -704,6 +849,7 @@ final class WindowSnapController: NSObject {
                         // worker finished; reconcile its pending movement.
                         self.probeIfNeeded(); return
                     }
+                    if self.traceActive { Diagnostics.log("SNAPTRACE lookup result gesture=\(serial) resolved=\(record != nil)") }
                     if let record {
                         self.drag = Drag(record: record, startPoint: startPoint)
                         self.probeIfNeeded()
@@ -725,13 +871,13 @@ final class WindowSnapController: NSObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.positionBusy = false
-                guard self.generation == serial, self.mouseDown, !self.pickerPaused, let current,
-                      let point = self.pendingPoint else { return }
-                let start = drag.record.frame
-                let moved = hypot(current.minX - start.minX, current.minY - start.minY)
-                let resized = abs(current.width - start.width) > 4 || abs(current.height - start.height) > 4
-                guard moved >= 8, !resized else { self.clearSelection(); return }
+                guard self.generation == serial, self.mouseDown, !self.pickerPaused, let point = self.pendingPoint else { return }
+                guard let current else { self.positionResult="AX frame unavailable"; return }
+                guard SnapWindowLookupGeometry.movedWithoutResizing(before: drag.record.frame, after: current) else {
+                    self.positionResult="not moved or resized"; self.clearSelection(); return
+                }
                 self.select(at: self.appKitPoint(point), flags: self.pendingFlags)
+                self.positionResult=self.selected != nil ? "target selected" : "no target"
             }
         }
     }
@@ -771,7 +917,9 @@ final class WindowSnapController: NSObject {
                 selector?.hide()
                 let zones = assigned.zones.map { $0.frame(in: screen.visibleFrame, gap: CGFloat(settings.gap)) }
                 if shownLayoutKey != key { zonePanel().show(zones, in: screen.visibleFrame); shownLayoutKey = key }
-                if let index = zoneIndex(assigned, at: point, on: screen, tolerance: 1) {
+                let hit = edgeSide(at: point, on: screen) != nil
+                    ? SnapWindowLookupGeometry.layoutEdgePoint(point, visibleFrame: screen.visibleFrame) : point
+                if let index = zoneIndex(assigned, at: hit, on: screen, tolerance: 1) {
                     showTarget(rect: zones[index], screen: screen, companions: zones.enumerated().filter { $0.offset != index }.map(\.element))
                 } else { selected = nil; preview?.orderOut(nil) }
                 return
@@ -838,6 +986,7 @@ final class WindowSnapController: NSObject {
         queue.async { [weak self] in
             guard gate.allows(serial) else { return }
             let ok = SnapAX.place(record.element, rect: target.rect, top: top)
+            Diagnostics.log("SNAP place success=\(ok)")
             let candidates = ok && assist ? SnapAX.windows(apps, top: top) : []
             DispatchQueue.main.async {
                 guard let self, ok else { return }
@@ -975,6 +1124,7 @@ final class WindowSnapController: NSObject {
         generation &+= 1
         gate.set(generation)
         drag = nil; capturedWindow = nil; mouseDownPoint = nil; lookupAttempts = 0
+        captureReason="not started";gestureDragEvents=0;positionResult="not probed"
         mouseDown = false; pendingPoint = nil; pendingFlags = []; lastProbe = 0
         clearSelection()
     }

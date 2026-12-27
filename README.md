@@ -5,71 +5,122 @@
   </picture>
 </p>
 
-<p align="center"><b>One Mac app. A more personal desktop.</b><br>Native window tools, launchers, desktop widgets and everyday controls. Enable only what you need.</p>
-<p align="center"><a href="https://github.com/dariusrobu/Mend/releases"><b>Downloads</b></a> · <a href="#meet-mend">Features</a> · <a href="#build-from-source">Build from source</a> · <a href="https://github.com/dariusrobu/Mend/issues">Feedback</a></p>
+<h1 align="center">Make your Mac yours.</h1>
+<p align="center">A native, modular macOS toolkit for the little things you do hundreds of times a day.<br>One app. Your choice of tools. Less clutter.</p>
 
-> **Development preview — Build 42.** This branch contains the new feature set and performance work. The currently published beta is an earlier build; its download does not contain every feature below. Hardware and real-world interaction testing are ongoing.
+<p align="center">
+  <a href="https://github.com/dariusrobu/Mend/releases"><b>Download Mend</b></a> ·
+  <a href="#meet-mend">Explore features</a> ·
+  <a href="#getting-started">Get started</a> ·
+  <a href="https://github.com/dariusrobu/Mend/issues">Give feedback</a>
+</p>
+
+<p align="center">macOS 14+ · Apple silicon &amp; Intel · Native Swift · Beta</p>
+
+<p align="center">
+  <a href="docs/readme/demo/mend-demo.mp4"><img src="docs/readme/demo/preview.gif" alt="Mend in action — desktop widgets, Hairline, LaunchGrid and Radiaal" width="100%"></a>
+  <br><a href="docs/readme/demo/mend-demo.mp4"><b>Watch the 14-second demo (MP4)</b></a>
+</p>
+
+> **Source snapshot: v0.3.2.1, Build 50.** Published installers may be older than this source snapshot. Snap edge detection is intermittently unreliable on some multi-display configurations; this is a known beta issue.
+
+> **Beta development build.** Mend is under active development. Some tools depend on your macOS version, connected hardware, and granted permissions. Check the release notes before downloading.
 
 ## Meet Mend
 
-Your Mac should work the way you do. Rather than running a separate utility for every small improvement, Mend brings them together in a native, modular app. Start with one tool and tailor the rest at your own pace.
+A desktop that works the way you do. Start with one feature, add others as you need them, and configure each visually. No need to install or run a separate utility for every small improvement.
 
-| Feature | What it does |
+### Move faster
+
+| Tool | What you can do |
 | --- | --- |
-| **Hairline** | A top-edge hub for your agenda, media, timer and file shelf, with configurable compact indicators. |
-| **Radiaal** | Open apps, files, folders and actions with a directional gesture; an optional second layer keeps extra actions close. |
-| **Dock** | Preview and switch windows, with media controls for supported players. Add a separate Extended Dock for your own shortcuts. |
-| **BackForth** | Mouse-side-button actions, gestures and horizontal scrolling. |
-| **Snap** | Arrange windows with visual snapping, shortcuts and saved workspaces, without automatic tiling. |
-| **LaunchGrid** | A familiar searchable app grid, custom folders and multi-display layouts. |
-| **Menuu** | Organize menu bar apps into visible and hidden groups on supported macOS versions. |
-| **Widgets** | Place useful clocks, timers, calendars, reminders, quick launchers and other widgets on your desktop. |
-| **Edge** | An optional screen-edge panel for quick access and system information. |
-| **OneFocus** | Keep one priority in sight, in your own accent color. |
-| **Awake** | Prevent idle sleep for a chosen duration or configured rule. |
-| **Pulse** | View system CPU, memory, network and supported hardware metrics. |
-| **Audio Mixer** | Adjust supported app audio sessions and output volume independently. |
-| **Display Brightness** | Separate hardware brightness for compatible displays; optional software dimming for unsupported connections, including DisplayLink. |
-| **Uninstaller** | Review related application files before moving selected items to the Trash. |
+| **Radiaal** | Open apps, files, folders and actions with a directional gesture. An optional outer layer adds more shortcuts. |
+| **LaunchGrid** | Bring back a familiar, searchable full-screen app grid with folders and automatic display-aware layouts. |
+| **Dock** | Preview and switch between windows, control supported media players, and optionally minimize windows from the Dock. |
+| **Extended Dock** | Add your own dock-like shortcut bar alongside the native Dock, with configurable placement, magnification and overflow behavior. |
+| **BackForth** | Customize side buttons and mouse gestures for navigation, desktop switching and scrolling. |
+| **Snap** | Drag windows to screen edges, choose layouts, use shortcuts, and save window arrangements. No automatic tiling. |
 
-## Built to stay out of your way
+### See what matters
 
-- **Modular:** turn tools on or off individually.
-- **Native:** Swift, AppKit and SwiftUI, without a browser-based desktop shell.
-- **Performance-minded:** demand-driven data collection, shared providers, bounded caches, and released hidden panels. Build 42 includes targeted CPU and memory optimizations; comparable real-world benchmarks are still pending.
-- **Visual configuration:** see what you are configuring rather than memorize a collection of shortcuts.
+| Tool | What you can do |
+| --- | --- |
+| **Hairline** | Keep your agenda, reminders, Now Playing, timer, file shelf and system glance close in a compact glass interface. Choose which modules appear. |
+| **Widgets** | Build your desktop with clocks, calendars, reminders, timers, quick launchers, countdowns and other useful widgets. |
+| **OneFocus** | Keep a single priority in sight, with your own accent color. |
+| **Menuu** | Group, hide and reveal menu bar icons on supported macOS versions. |
+| **Edge** | Open an optional screen-edge panel for quick tools and information. |
 
-## Install
+### Take control
 
-Mend targets macOS 14 (Sonoma) or later, on Apple silicon and Intel. Some features require a newer macOS version or compatible hardware.
+| Tool | What you can do |
+| --- | --- |
+| **Awake** | Keep your Mac awake temporarily or using configured rules. |
+| **Pulse** | See CPU, memory, network and supported hardware metrics. |
+| **Audio Mixer** | Control supported application audio sessions independently and choose an output device. |
+| **Display Brightness** | Adjust compatible physical displays or enable software dimming on unsupported connections. |
+| **Uninstaller** | Review associated application files, including supported caches, before moving the selected files to the Trash. |
 
-1. Open [Releases](https://github.com/dariusrobu/Mend/releases), download the DMG for the desired published beta, and open it.
-2. Drag **Mend.app** to **Applications**, then open it.
-3. Click the **M** menu bar icon to open settings and enable the tools you want.
+## See it in action
 
-The development build is not notarized. If macOS blocks a trusted build, see [Apple's instructions](https://support.apple.com/en-us/102445). Quit older standalone BackForth, Menuu, Radiaal, Hairline and OneFocus apps before using their integrated counterparts.
+<p align="center"><img src="docs/readme/demo/desktop.jpg" width="100%" alt="Mend desktop with clock, weather and calendar widgets"></p>
 
-## Permissions and compatibility
+| Hairline | Radiaal |
+| --- | --- |
+| <img src="docs/readme/demo/hairline.jpg" width="100%" alt="Compact Hairline glass panel"> | <img src="docs/readme/demo/radiaal.jpg" width="100%" alt="Four-direction Radiaal launcher"> |
+| Agenda, media and system information at a glance. | Open your favorites with a directional gesture. |
 
-Grant permissions only for the tools you enable. Accessibility / Device Control and Data Access is needed for system-wide window and input actions. Optional Screen Recording enables window thumbnails. Calendar and Reminders access is needed for agenda features; optional Location enables local weather via Open-Meteo. Audio control may require macOS audio capture permission and compatible app sessions. Menuu requires supported macOS visibility APIs and Mend installed in Applications. DisplayLink software dimming changes the rendered image, not the physical backlight. Not all devices expose every system metric.
+<p align="center"><img src="docs/readme/demo/launchgrid.jpg" width="100%" alt="LaunchGrid full-screen application launcher"></p>
+
+## Designed to get out of your way
+
+- **Modular by design.** Enable only the tools you want. Change your mind any time.
+- **Native macOS.** Built with Swift, AppKit and SwiftUI, rather than a browser-based desktop shell.
+- **Visual setup.** An interactive onboarding guides you through your chosen tools; each feature has its own visual settings.
+- **Performance matters.** Demand-driven sampling, shared providers, bounded caches and inactive panel cleanup reduce unnecessary work. In a short 40-second idle observation on an Apple silicon Mac, Build 49 recorded 0.0% CPU across eight samples and approximately 147 MiB memory. This is not a guaranteed result; workload, modules, displays and hardware affect usage. Longer controlled measurements are ongoing.
+
+## Getting started
+
+1. Download the appropriate beta from [GitHub Releases](https://github.com/dariusrobu/Mend/releases).
+2. Open the DMG and drag **Mend.app** to **Applications**.
+3. Launch Mend and select the tools you want during onboarding. You can reopen settings from the **M** menu bar icon.
+4. Grant only the permissions needed by the features you enable.
+
+**Updating:** quit Mend, replace Mend.app in Applications and reopen it. Updates retain the same preference domain. Do not remove your settings unless you explicitly want a clean start.
+
+The development build is not notarized. If macOS blocks a build you trust, see [Apple's instructions](https://support.apple.com/en-us/102445). Quit older standalone BackForth, Menuu, Radiaal, Hairline and OneFocus apps before using their integrated counterparts.
+
+## Compatibility and permissions
+
+Mend targets macOS 14 Sonoma or later on Apple silicon and Intel. Specific tools may depend on newer APIs or available hardware.
+
+| Permission / limitation | Why it matters |
+| --- | --- |
+| Accessibility / Device Control and Data Access | Global mouse actions, shortcuts, window management and Dock controls. |
+| Screen Recording (optional) | Real window thumbnails in the Dock. |
+| Calendar and Reminders (optional) | Agenda and reminder features. |
+| Location (optional) | Local weather through Open-Meteo. |
+| Audio capture (where needed) | Supported per-app audio sessions. |
+| Menu bar visibility APIs | Menuu needs a compatible macOS version and installation in Applications. |
+| Display hardware | Hardware brightness depends on the display connection. Software dimming changes the image rather than the physical backlight. |
 
 ## Build from source
 
-Install Xcode, CMake and Python 3 and clone with submodules:
+Install Xcode, CMake and Python 3, then clone with the pinned submodule:
 
 ```sh
-git clone --recurse-submodules --branch develop/b42-performance https://github.com/dariusrobu/Mend.git
+git clone --recurse-submodules https://github.com/dariusrobu/Mend.git
 cd Mend/Maac
 zsh test.sh
 zsh build.sh
 open build/Mend.app
 ```
 
-Run `zsh create-dmg.sh` to package a locally signed development DMG. The pinned MediaRemote Adapter submodule must be present. The build targets both arm64 and x86_64. Optional benchmark script: `python3 measure-mend-comparison.py --help`.
+Run `zsh create-dmg.sh` to package a locally signed development DMG. The build targets arm64 and x86_64. The pinned MediaRemote Adapter submodule must be present. Optional benchmark script: `python3 measure-mend-comparison.py --help`.
 
 ## Feedback
 
-Tell us what you were trying to do, what happened, your macOS version, Mac architecture and Mend build. Use [GitHub Issues](https://github.com/dariusrobu/Mend/issues). Review diagnostics for personal information before sharing. All features are under active development.
+Have an idea or found a bug? [Open an issue](https://github.com/dariusrobu/Mend/issues). Include your macOS version, Mac architecture, Mend version and steps to reproduce. Review any diagnostics for personal information before sharing. Beta feedback is especially welcome for multi-display layouts, desktop gestures and window management.
 
 ## Credits
 

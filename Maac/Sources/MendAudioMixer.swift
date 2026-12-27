@@ -155,6 +155,7 @@ private enum MendHAL {
             let running = value(process, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0)) == 1
             var previous = grouped[bundle] ?? (bundle, [], [])
             if includeNames, running, previous.name == bundle {
+                // Group names stay truthful even for helper audio processes.
                 previous.name = NSRunningApplication(processIdentifier: pid)?.localizedName ?? bundle
             }
             previous.processes.append(process)
@@ -471,7 +472,7 @@ private final class MendAudioBackend {
         processListeners.removeAll { !requested.contains($0.0) }
         for id in requested.subtracting(observedProcessIDs) {
             add(id, MendHAL.address(kAudioProcessPropertyIsRunningOutput), demand: .sessions, into: &processListeners)
-            add(id, MendHAL.address(kAudioProcessPropertyDevices), demand: .sessions, into: &processListeners)
+            add(id, MendHAL.address(kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput), demand: .sessions, into: &processListeners)
         }
         observedProcessIDs = requested
     }
@@ -565,7 +566,7 @@ private final class MendAudioBackend {
                 var presentation = app
                 let active = app.activeProcesses
                 let compatible = active.filter {
-                    MendAudioTapPolicy.compatibleRoute(processDevices: MendHAL.ids($0, kAudioProcessPropertyDevices),
+                    MendAudioTapPolicy.compatibleRoute(processDevices: MendHAL.ids($0, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput),
                                                        outputDevices: availableOutputs, defaultOutput: output)
                 }
                 presentation.controllable = !active.isEmpty && compatible.count == active.count
@@ -624,6 +625,8 @@ final class MendAudioMixer: ObservableObject {
     static let shared = MendAudioMixer()
     private static let enabledKey = "mend.audioMixer.enabled"
     private static let levelsKey = "mend.audioMixer.levels.v1"
+    private static let menuBarKey = "mend.audioMixer.menuBarIcon"
+    @Published private(set) var showMenuBarIcon = UserDefaults.standard.bool(forKey: MendAudioMixer.menuBarKey)
     @Published private(set) var enabled = false
     @Published private(set) var devices: [MendAudioDevice] = []
     @Published private(set) var currentOutput: AudioObjectID = 0
@@ -638,6 +641,11 @@ final class MendAudioMixer: ObservableObject {
     private var pendingSave: DispatchWorkItem?
     private init() {}
     func restoreEnabled() { if UserDefaults.standard.bool(forKey: Self.enabledKey) { setEnabled(true) } }
+    func setMenuBarIcon(_ visible: Bool) {
+        guard showMenuBarIcon != visible else { return }
+        showMenuBarIcon = visible
+        UserDefaults.standard.set(visible, forKey: Self.menuBarKey)
+    }
     func setEnabled(_ next: Bool) {
         guard next != enabled else { return }
         enabled = next
@@ -720,6 +728,7 @@ private struct MendAudioOutputControls: View {
     var compact = false
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if !compact {
             HStack(spacing: 8) {
                 Image(systemName: "hifispeaker.fill").font(.system(size: 13)).foregroundStyle(.secondary)
                 Text("Output").fontWeight(.medium)
@@ -729,6 +738,7 @@ private struct MendAudioOutputControls: View {
                         ForEach(model.devices) { Text($0.name).tag($0.id) }
                     }.labelsHidden().controlSize(.small).accessibilityLabel("Audio output device")
                 } else { Text("No device").foregroundStyle(.secondary) }
+            }
             }
             if let volume = model.masterVolume {
                 HStack(spacing: 9) {
@@ -772,7 +782,9 @@ private struct MendAudioSessionRow: View {
                 }
             }
             if !app.controllable {
-                Label("Not on the selected output", systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+                Label("Output route unavailable", systemImage: "info.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .help("This session does not have a verified route to the selected output. Native playback remains unchanged.")
             } else if let error {
                 Text(error).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack {
@@ -810,6 +822,7 @@ struct MendAudioMixerSettings: View {
                 Toggle("Enable audio mixer", isOn: Binding(get: { model.enabled }, set: model.setEnabled)).font(.headline)
             }
             if model.enabled {
+                Toggle("Show Audio Mixer in menu bar", isOn: Binding(get: { model.showMenuBarIcon }, set: model.setMenuBarIcon))
                 MendAudioOutputControls(model: model)
                     .padding(12).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
                 if #available(macOS 14.2, *) {
@@ -837,8 +850,15 @@ struct MendAudioMixerSettings: View {
 
 struct MendAudioMixerQuickView: View {
     @ObservedObject private var model = MendAudioMixer.shared
+    private var rowsHeight: CGFloat {
+        MendAudioQuickLayout.rowsHeight(model.applications.map { app in
+            if !app.controllable { return .unavailable }
+            if model.errors[app.id] != nil { return .error }
+            return .adjustable
+        })
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 8) {
             if model.enabled {
                 MendAudioOutputControls(model: model, compact: true)
                 Divider()
@@ -853,15 +873,18 @@ struct MendAudioMixerQuickView: View {
                     Text("No active audio sessions").font(.caption).foregroundStyle(.secondary)
                 } else {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 11) {
+                        VStack(alignment: .leading, spacing: 7) {
                             ForEach(model.applications) { app in
                                 MendAudioSessionRow(model: model, app: app, compact: true)
+                                    .frame(minHeight: 34, alignment: .topLeading)
                             }
                         }
-                    }.frame(height: min(250, CGFloat(model.applications.count)*60))
+                    }.frame(height: min(220, rowsHeight))
+                    .scrollIndicators(rowsHeight > 220 ? .visible : .hidden)
                 }
             } else { Text("Audio Mixer is disabled").font(.caption).foregroundStyle(.secondary) }
-        }.padding(13).frame(width: 310)
+        }.padding(12).frame(width: 310, alignment: .topLeading)
+            .fixedSize(horizontal: false, vertical: true)
             .onAppear { model.showDetails() }.onDisappear { model.hideDetails() }
     }
 }

@@ -83,6 +83,7 @@ final class MendSettingsHubModel: ObservableObject {
     @Published var selectedFeature: MendFeature = .hairline
     @Published var moduleStates: [MendFeature: Bool] = [:]
     var setModuleEnabled: (MendFeature, Bool) -> Void = { _, _ in }
+    var showOnboarding: () -> Void = {}
     func enabled(_ feature: MendFeature) -> Bool { moduleStates[feature] ?? false }
     @Published var dockIconVisible = true
     @Published var dockIconError: String?
@@ -128,6 +129,7 @@ struct MendSettingsHubView: View {
                     }
                     Divider().padding(.vertical, 8)
                     Text("General").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Button(action: model.showOnboarding) { Label("Get Started", systemImage: "questionmark.circle") }.buttonStyle(.plain).padding(.vertical, 4)
                     Toggle("Show Mend in Dock", isOn: Binding(get: { model.dockIconVisible }, set: model.setDockIconVisible))
                         .toggleStyle(.switch).font(.system(size: 12))
                     Text("Always available from the menu bar.").font(.caption2).foregroundStyle(.secondary)

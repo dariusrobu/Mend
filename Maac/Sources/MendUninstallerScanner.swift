@@ -539,3 +539,4 @@ struct MendUninstallScanner: Sendable {
         return result
     }
 }
+

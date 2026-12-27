@@ -402,6 +402,12 @@ struct HairlineTimerState: Equatable, Codable {
         return result
     }
     func remaining(at now: Date) -> Int { max(0, Int(ceil(deadline.map { $0.timeIntervalSince(now) } ?? pausedRemaining))) }
+    static func parseMinutes(_ input: String) -> Int? {
+        let cleaned = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let value = Int(cleaned), (1...180).contains(value) else { return nil }
+        return value
+    }
     mutating func setMinutes(_ minutes: Int) {
         guard !running else { return }
         duration = min(max(minutes, 1), 180) * 60

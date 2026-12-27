@@ -139,3 +139,7 @@ build/audio-render-ring-tests
 xcrun swiftc -swift-version 5 -parse-as-library Sources/MendAudioDisplayPolicy.swift Tests/MendAudioDisplayRefreshPolicyTests.swift -o build/audio-display-refresh-tests
 build/audio-display-refresh-tests
 python3 measure-mend-comparison.py --self-test
+
+# Local-only tutorial navigation and version gate
+xcrun swiftc -swift-version 5 -parse-as-library Sources/MendOnboardingState.swift Tests/MendOnboardingTests.swift -o build/onboarding-tests
+build/onboarding-tests

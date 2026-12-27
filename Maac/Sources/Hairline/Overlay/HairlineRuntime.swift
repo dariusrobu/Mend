@@ -100,3 +100,4 @@ final class HairlineTimerStore: ObservableObject {
     var display: String { String(format: "%02d:%02d", remaining / 60, remaining % 60) }
     deinit { wake?.invalidate() }
 }
+

@@ -5,7 +5,7 @@ Outputs reproducible JSON to stdout; redirect to a file if desired.
 """
 import argparse, datetime, json, math, os, plistlib, re, statistics, subprocess, sys, time
 
-ROW = re.compile(r'^\s*(\d+)\s+(\d+(?:\.\d+)?)%?\s+(\S+)\s+(\S+)\s+(\d+)\s*$')
+ROW = re.compile(r'^\s*(\d+)\s+(\d+(?:\.\d+)?)%?\s+(\S+)\s+(\S+)\s+(\d+)(?:/\d+)?\s*$')
 MEM = re.compile(r'^(\d+(?:\.\d+)?)([KMGTPE]?)(?:B)?[+-]?$')
 
 def run(args):
@@ -65,7 +65,7 @@ def main():
     parser.add_argument('--self-test',action='store_true')
     args=parser.parse_args()
     if args.self_test:
-        r=parse('12 99.0 12M 15M 4\n12 0.3 13M+ 16M- 5\n12 0.2 14M 17M 5', [12])[12]
+        r=parse('12 99.0 12M 15M 4\n12 0.3 13M+ 16M- 5/1\n12 0.2 14M 17M 5', [12])[12]
         assert len(r)==2 and r[0]['physical_memory_bytes']==13*1024**2
         assert summarize(r)['cpu_pct']['median']==.25
         print('Parser and statistics: PASS'); return

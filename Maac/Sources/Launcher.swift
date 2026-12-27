@@ -343,6 +343,10 @@ final class LauncherController: NSObject, NSWindowDelegate {
     private var lastReservedTrigger:RadialTrigger?
     private(set) var started=false
     var isEnabled:Bool{config.enabled}
+    var onboardingSecondLayer: Bool { config.allowsSecondLayer }
+    var onboardingLabels: Bool { config.showLabels }
+    func setOnboardingSecondLayer(_ value: Bool) { store.update { $0.secondLayerEnabled = value } }
+    func setOnboardingLabels(_ value: Bool) { store.update { $0.showLabels = value } }
     func setEnabled(_ enabled:Bool){store.update{$0.enabled=enabled};if enabled{start()}else{stop()}}
     var onWindowSnapAction:((String)->Void)?
     var onWindowSnapCatalog:(()->[RadialWindowAction])?
