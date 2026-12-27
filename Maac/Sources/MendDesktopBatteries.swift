@@ -3,7 +3,7 @@ import CoreBluetooth
 import IOKit.ps
 import SwiftUI
 
-struct MendBatteryRow: Identifiable {
+struct MendBatteryRow: Identifiable, Equatable {
     let id: String
     let name: String
     let percent: Int?
@@ -41,6 +41,7 @@ final class MendDesktopBatteriesStore: NSObject, ObservableObject, CBCentralMana
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        timer?.tolerance = 6
     }
 
     func deactivate() {
@@ -107,7 +108,7 @@ final class MendDesktopBatteriesStore: NSObject, ObservableObject, CBCentralMana
                                          percent: reading.percent, charging: reading.charging,
                                          symbol: "dot.radiowaves.left.and.right"))
         }
-        rows = result
+        if rows != result { rows = result }
     }
 
     private func requestPowerRead() {

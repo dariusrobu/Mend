@@ -32,6 +32,11 @@ struct CalendarGroupingTests {
                                                    from: CalendarGrouping.group([timed, allDay], calendar: calendar),
                                                    calendar: calendar)
         precondition(selected.map(\.id) == ["all-day", "timed"], "all-day events should come first")
-        print("Calendar grouping tests passed")
+        precondition(NextEventRefreshPolicy.shouldRefresh(now: thursday, lastRefresh: .distantPast, nextEnd: nil))
+        precondition(!NextEventRefreshPolicy.shouldRefresh(now: thursday, lastRefresh: thursday.addingTimeInterval(-60), nextEnd: timed.end))
+        precondition(NextEventRefreshPolicy.shouldRefresh(now: thursday, lastRefresh: thursday.addingTimeInterval(-300), nextEnd: timed.end))
+        precondition(NextEventRefreshPolicy.shouldRefresh(now: timed.end, lastRefresh: timed.end.addingTimeInterval(-5), nextEnd: timed.end))
+        precondition(NextEventRefreshPolicy.shouldRefresh(now: thursday, lastRefresh: thursday.addingTimeInterval(60), nextEnd: timed.end))
+        print("Calendar grouping and next-event refresh policy tests passed")
     }
 }
