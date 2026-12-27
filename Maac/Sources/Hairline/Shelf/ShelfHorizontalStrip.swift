@@ -9,7 +9,7 @@ struct ShelfHorizontalStrip: NSViewRepresentable {
     let accepted: (Set<UUID>) -> Void
 
     final class Coordinator {
-        var snapshot: [String] = []
+        var snapshot: [ShelfItem] = []
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -27,7 +27,7 @@ struct ShelfHorizontalStrip: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let document = scroll.documentView else { return }
-        let snapshot = items.map { "\($0.id.uuidString):\($0.exists)" }
+        let snapshot = items
         guard context.coordinator.snapshot != snapshot else { return }
         context.coordinator.snapshot = snapshot
         document.subviews.forEach { $0.removeFromSuperview() }
@@ -108,11 +108,11 @@ final class ShelfChipView: NSView, NSDraggingSource {
     }
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        [.copy, .move, .link]
+        [.copy]
     }
 
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-        if operation.contains(.copy) || operation.contains(.move) || operation.contains(.link) { accepted?() }
+        if operation.contains(.copy) { accepted?() }
         dragInProgress = false
         dragEnded?()
     }

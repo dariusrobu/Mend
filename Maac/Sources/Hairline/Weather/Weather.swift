@@ -41,6 +41,10 @@ final class WeatherStore: NSObject, ObservableObject, @preconcurrency CLLocation
     private let manager = CLLocationManager()
     private var lastLocation: CLLocation?
     private var lastRefresh = Date.distantPast
+    private var visible = false
+    private var request: URLSessionDataTask?
+    private var requestingLocation = false
+    private var generation = 0
 
     override init() {
         super.init()
@@ -48,7 +52,20 @@ final class WeatherStore: NSObject, ObservableObject, @preconcurrency CLLocation
         manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
     }
 
+    func setVisible(_ value: Bool) {
+        guard visible != value else { return }
+        visible = value
+        if value { refreshIfStale() }
+        else {
+            generation += 1
+            request?.cancel(); request = nil
+            requestingLocation = false
+            manager.stopUpdatingLocation()
+            if case .loading = status { status = .inactive }
+        }
+    }
     func activate() {
+        guard visible else { return }
         switch manager.authorizationStatus {
         case .notDetermined:
             manager.requestWhenInUseAuthorization()
@@ -60,13 +77,19 @@ final class WeatherStore: NSObject, ObservableObject, @preconcurrency CLLocation
     }
 
     func refreshIfStale() {
-        guard manager.authorizationStatus == .authorized || manager.authorizationStatus == .authorizedAlways else { return }
+        guard visible, request == nil, !requestingLocation else { return }
+        switch manager.authorizationStatus {
+        case .authorized, .authorizedAlways: break
+        case .denied, .restricted: status = .denied; return
+        default: return
+        }
         guard Date().timeIntervalSince(lastRefresh) > 900 else { return }
         if let lastLocation { fetch(at: lastLocation) }
-        else { status = .loading; manager.requestLocation() }
+        else { requestingLocation = true; status = .loading; manager.requestLocation() }
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard visible else { return }
         switch manager.authorizationStatus {
         case .authorized, .authorizedAlways: refreshIfStale()
         case .denied, .restricted: status = .denied
@@ -75,16 +98,22 @@ final class WeatherStore: NSObject, ObservableObject, @preconcurrency CLLocation
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let location = locations.last else { return }
+        requestingLocation = false
+        guard visible, let location = locations.last else { return }
         lastLocation = location
         fetch(at: location)
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        requestingLocation = false
+        guard visible else { return }
         status = .unavailable
     }
 
     private func fetch(at location: CLLocation) {
+        guard visible, request == nil else { return }
+        generation += 1
+        let token = generation
         var components = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
         components.queryItems = [
             URLQueryItem(name: "latitude", value: String(location.coordinate.latitude)),
@@ -93,7 +122,7 @@ final class WeatherStore: NSObject, ObservableObject, @preconcurrency CLLocation
         ]
         guard let url = components.url else { status = .unavailable; return }
         status = .loading
-        URLSession.shared.dataTask(with: url) { [weak self] data, _, error in
+        let task = URLSession.shared.dataTask(with: url) { [weak self] data, _, error in
             let reading: WeatherReading? = {
                 guard error == nil, let data,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -108,10 +137,13 @@ final class WeatherStore: NSObject, ObservableObject, @preconcurrency CLLocation
                                       precipitationProbability: current["precipitation_probability"] as? Int)
             }()
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.visible, self.generation == token else { return }
+                self.request = nil
                 if let reading { self.status = .ready(reading); self.lastRefresh = Date() }
                 else { self.status = .unavailable }
             }
-        }.resume()
+        }
+        request = task
+        task.resume()
     }
 }

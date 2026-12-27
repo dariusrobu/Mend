@@ -8,6 +8,8 @@ final class VisibilityRestriction {
     private var pending: NSObject?
     private var concealed = Set<String>()
     private var observation: NSKeyValueObservation?
+    private var lastRunning: Set<String> = []
+    var onFailure: ((String) -> Void)?
 
     // On macOS 27, MenuBarAgent may ignore allow-list entries for apps outside
     // /Applications. Applying the restriction there can hide Menuu's own icon.
@@ -37,24 +39,31 @@ final class VisibilityRestriction {
     static var isAvailable: Bool { availability.available }
     static var availabilityReason: String { availability.reason }
 
-    init() {
+    var isSettled: Bool { pending == nil }
+
+    private func observeIfNeeded() {
+        guard observation == nil else { return }
         observation = NSWorkspace.shared.observe(\.runningApplications, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in self?.apply() }
+            Task { @MainActor in
+                guard let self, !self.concealed.isEmpty else { return }
+                let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+                if running != self.lastRunning { self.apply(running:running) }
+            }
         }
     }
 
     func hide(_ bundles: Set<String>) {
         let next = bundles.subtracting([Bundle.main.bundleIdentifier ?? "com.menuu.app"])
-        guard next != concealed else {
-            Diagnostics.log("MENUBAR restriction unchanged requested=\(next.sorted()) active=\(active != nil) pending=\(pending != nil)")
-            return
-        }
+        guard next != concealed else { return }
         concealed = next
+        if next.isEmpty { observation?.invalidate(); observation = nil }
+        else { observeIfNeeded() }
         apply()
     }
 
-    private func apply() {
-        let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+    private func apply(running cached: Set<String>? = nil) {
+        let running = cached ?? Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        lastRunning = running
         let matched = concealed.intersection(running)
         Diagnostics.log("MENUBAR apply requested=\(concealed.sorted()) matchedRunning=\(matched.sorted()) installed=\(Self.isInstalledInApplications) api=\(Self.availabilityReason) active=\(active != nil)")
         guard Self.canHide, !matched.isEmpty else {
@@ -72,6 +81,9 @@ final class VisibilityRestriction {
               let config = allocated.perform(NSSelectorFromString("initWithAllowedSystemItems:allowedBundleIdentifiers:"), with: systemItems, with: allowed)?.takeRetainedValue(),
               let assertionClass = NSClassFromString("MBAssessmentModeAssertion") as? NSObject.Type else {
             Diagnostics.log("MENUBAR ERROR could not create assessment configuration or assertion class")
+            invalidate(&active); invalidate(&pending)
+            concealed = []; observation?.invalidate(); observation = nil; lastRunning = []
+            onFailure?("macOS could not create the menu bar restriction. All icons restored.")
             return
         }
         let next = assertionClass.init()
@@ -94,6 +106,9 @@ final class VisibilityRestriction {
         if let failure {
             Diagnostics.log("MENUBAR ERROR assessment activation failed: \(failure)")
             unsafeBitCast(next, to: MenuuRestrictionAssertion.self).invalidate()
+            invalidate(&active)
+            concealed = []; observation?.invalidate(); observation = nil; lastRunning = []
+            onFailure?("macOS rejected the menu bar restriction. All icons restored.")
             return
         }
         invalidate(&active)

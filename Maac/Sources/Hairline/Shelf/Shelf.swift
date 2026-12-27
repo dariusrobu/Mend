@@ -1,37 +1,195 @@
 import AppKit
+import QuickLookUI
 import SwiftUI
 
-struct ShelfItem: Identifiable {
-    let id = UUID()
+struct ShelfItem: Identifiable, Equatable {
+    let id: UUID
     let url: URL
-    var exists: Bool { FileManager.default.fileExists(atPath: url.path) }
+    let exists: Bool
 }
 
 @MainActor
 final class ShelfStore: ObservableObject {
+    static let shared = ShelfStore()
     @Published private(set) var items: [ShelfItem] = []
     @Published var selectedIDs = Set<UUID>()
+    @Published private(set) var actionIssue: String?
+    private let defaults: UserDefaults
+    private var manifest: ShelfManifest
+    private var visibleDemand = ShelfVisibilityDemand()
+    private var existenceTask: Task<Void, Never>?
+    private var existenceGeneration = 0
+    private let preview = ShelfPreviewController()
+    private let share = ShelfAirDropController()
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        manifest = ShelfManifest.load(from: defaults)
+        // Persisted paths are not checked until Shelf is displayed explicitly.
+        items = manifest.references.map { ShelfItem(id: $0.id, url: $0.url, exists: false) }
+        share.onResult = { [weak self] issue in self?.actionIssue = issue }
+    }
+
+    func setVisible(_ value: Bool, consumer: String) {
+        switch visibleDemand.setVisible(value, consumer: consumer) {
+        case .unchanged: break
+        case .firstVisible: refreshExistenceAsync()
+        case .lastHidden: cancelExistenceRefresh()
+        }
+    }
+
+    /// Called only when a surface becomes visible. Bookmarks can touch
+    /// sleeping disks, so resolve outside the AppKit event loop. Cancel the
+    /// actual worker (not just the publication task) when the last surface closes.
+    func refreshExistenceAsync() {
+        guard existenceTask == nil, visibleDemand.isVisible else { return }
+        existenceGeneration += 1
+        let token = existenceGeneration
+        let original = manifest
+        let worker = Task.detached(priority: .utility) { () -> (ShelfManifest, [ShelfItem])? in
+            var resolved = original
+            var items: [ShelfItem] = []
+            items.reserveCapacity(original.references.count)
+            for original in original.references {
+                guard !Task.isCancelled else { return nil }
+                var reference = original; let exists = reference.resolve()
+                resolved.update(reference)
+                items.append(ShelfItem(id: reference.id, url: reference.url, exists: exists))
+            }
+            return Task.isCancelled ? nil : (resolved, items)
+        }
+        existenceTask = Task { [weak self] in
+            let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+            guard let self, self.existenceGeneration == token else { return }
+            defer { self.existenceTask = nil }
+            guard !Task.isCancelled, self.visibleDemand.isVisible, self.manifest == original, let result else { return }
+            if self.manifest != result.0 { self.manifest = result.0; self.manifest.save(to: self.defaults) }
+            if self.items != result.1 { self.items = result.1 }
+        }
+    }
+
+    private func cancelExistenceRefresh() {
+        existenceGeneration += 1
+        existenceTask?.cancel(); existenceTask = nil
+    }
 
     func add(_ urls: [URL]) {
-        HairlineLog.record("shelf.add requested=\(urls.count) names=\(urls.map(\.lastPathComponent))")
+        let before = manifest
         for url in urls where url.isFileURL {
             let original = url.standardizedFileURL
-            guard !items.contains(where: { $0.url == original }) else {
-                HairlineLog.record("shelf.add skipped_duplicate=\(original.path)")
-                continue
-            }
-            items.append(ShelfItem(url: original))
+            guard !manifest.references.contains(where: { $0.url == original }) else { continue }
+            _ = manifest.append(ShelfReference.original(original))
         }
-        HairlineLog.record("shelf.add finished total=\(items.count)")
+        if manifest != before { manifest.save(to: defaults) }
+        refreshExistence()
+        HairlineLog.record("shelf.add requested=\(urls.count) total=\(items.count)")
     }
 
     func remove(_ ids: Set<UUID>) {
-        HairlineLog.record("shelf.remove count=\(ids.count) names=\(items.filter { ids.contains($0.id) }.map { $0.url.lastPathComponent })")
-        items.removeAll { ids.contains($0.id) }
+        let wasResolving = existenceTask != nil
+        cancelExistenceRefresh()
+        let before = manifest
+        manifest.remove(ids)
+        if manifest != before {
+            manifest.save(to: defaults)
+            items = items.filter { !ids.contains($0.id) }
+        }
         selectedIDs.subtract(ids)
+        if wasResolving && visibleDemand.isVisible { refreshExistenceAsync() }
+        HairlineLog.record("shelf.remove references=\(ids.count)")
     }
 
-    func refreshExistence() { objectWillChange.send() }
+    func refreshExistence() {
+        cancelExistenceRefresh()
+        let before = manifest
+        let originals = manifest.references
+        let refreshed = originals.map { original -> ShelfItem in
+            var reference = original
+            let exists = reference.resolve()
+            manifest.update(reference)
+            return ShelfItem(id: reference.id, url: reference.url, exists: exists)
+        }
+        if manifest != before { manifest.save(to: defaults) }
+        if refreshed != items { items = refreshed }
+    }
+
+    var selectedAvailableCount: Int { items.filter { selectedIDs.contains($0.id) && $0.exists }.count }
+    func previewSelected() {
+        refreshExistence()
+        let chosen = items.filter { selectedIDs.contains($0.id) }
+        guard chosen.count == 1, let item = chosen.first, item.exists else {
+            actionIssue = "Select one available file to preview."
+            return
+        }
+        actionIssue = preview.show(item.url) ? nil : "Quick Look could not preview this file."
+    }
+    func airDropSelected() {
+        refreshExistence()
+        let chosen = items.filter { selectedIDs.contains($0.id) }
+        guard !chosen.isEmpty, chosen.allSatisfy(\.exists) else {
+            actionIssue = "Select available files to share."
+            return
+        }
+        // Opens the macOS picker; only the person chooses a recipient and sends.
+        actionIssue = share.show(chosen.map(\.url)) ? nil : "AirDrop is unavailable. Try again when AirDrop is enabled."
+    }
+    func dismissIssue() { actionIssue = nil }
+}
+
+@MainActor
+private final class ShelfPreviewController: NSObject, NSWindowDelegate {
+    private var window: NSWindow?
+    func show(_ url: URL) -> Bool {
+        window?.close()
+        let frame = NSRect(x: 0, y: 0, width: 680, height: 510)
+        guard let view = QLPreviewView(frame: frame, style: .normal) else { return false }
+        let window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .resizable],
+                              backing: .buffered, defer: false)
+        window.title = "Shelf Preview — Mend"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        view.shouldCloseWithWindow = true
+        view.autostarts = false
+        view.previewItem = url as NSURL
+        view.autoresizingMask = [.width, .height]
+        window.contentView = view
+        self.window = window
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        return true
+    }
+    func windowWillClose(_ notification: Notification) {
+        if let closing = notification.object as? NSWindow, closing === window { window = nil }
+    }
+}
+
+@MainActor
+private final class ShelfAirDropController: NSObject, NSSharingServiceDelegate {
+    private var service: NSSharingService?
+    var onResult: ((String?) -> Void)?
+    func show(_ urls: [URL]) -> Bool {
+        guard service == nil else { return false }
+        guard let airDrop = NSSharingService(named: .sendViaAirDrop) else { return false }
+        let files = urls.map { $0 as NSURL }
+        guard airDrop.canPerform(withItems: files) else { return false }
+        service = airDrop
+        airDrop.delegate = self
+        NSApp.activate(ignoringOtherApps: true)
+        airDrop.perform(withItems: files)
+        return true
+    }
+    func sharingService(_ sharingService: NSSharingService, didShareItems items: [Any]) {
+        service = nil
+        onResult?(nil)
+        HairlineLog.record("shelf.airdrop completed count=\(items.count)")
+        // Retain original references after sharing; no original is removed.
+    }
+    func sharingService(_ sharingService: NSSharingService, didFailToShareItems items: [Any], error: Error) {
+        service = nil
+        onResult?("AirDrop did not finish. Your files remain in Shelf.")
+        HairlineLog.record("shelf.airdrop not_completed count=\(items.count)")
+    }
 }
 
 struct ShelfView: View {
@@ -62,13 +220,24 @@ struct ShelfView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .padding(5)
                     .background(HairlineStyle.card, in: RoundedRectangle(cornerRadius: 16))
-                HStack {
-                    Text("Drag a file, or Command-click to select more.")
-                        .font(.caption).foregroundStyle(.secondary)
+                Text("Drag copies, or Command-click to select more. Original files stay in place.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Button("Preview") { store.previewSelected() }
+                        .disabled(store.selectedIDs.count != 1 || store.selectedAvailableCount != 1)
+                    Button("AirDrop") { store.airDropSelected() }
+                        .disabled(store.selectedIDs.isEmpty || store.selectedAvailableCount != store.selectedIDs.count)
                     Spacer(minLength: 4)
                     Button("Remove") { store.remove(store.selectedIDs) }
                         .disabled(store.selectedIDs.isEmpty)
-                        .buttonStyle(.bordered)
+                }.buttonStyle(.bordered).controlSize(.small)
+                if let issue = store.actionIssue {
+                    HStack {
+                        Text(issue).font(.caption).foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Button { store.dismissIssue() } label: { Image(systemName: "xmark") }
+                            .buttonStyle(.plain)
+                    }
                 }
             }
         }
@@ -95,8 +264,8 @@ struct ShelfTable: NSViewRepresentable {
         table.allowsEmptySelection = true
         table.verticalMotionCanBeginDrag = true
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
-        table.setDraggingSourceOperationMask([.copy, .move, .link], forLocal: false)
-        table.setDraggingSourceOperationMask([.copy, .move, .link], forLocal: true)
+        table.setDraggingSourceOperationMask([.copy], forLocal: false)
+        table.setDraggingSourceOperationMask([.copy], forLocal: true)
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("file"))
         column.width = 390
         column.resizingMask = .autoresizingMask
@@ -119,7 +288,7 @@ struct ShelfTable: NSViewRepresentable {
         coordinator.dragStarted = dragStarted
         coordinator.dragEnded = dragEnded
         coordinator.accepted = accepted
-        let snapshot = items.map { ItemSnapshot(id: $0.id, exists: $0.exists) }
+        let snapshot = items.map { ItemSnapshot(id: $0.id, url: $0.url, exists: $0.exists) }
         if snapshot != coordinator.snapshot {
             coordinator.items = items
             coordinator.snapshot = snapshot
@@ -133,6 +302,7 @@ struct ShelfTable: NSViewRepresentable {
 
     struct ItemSnapshot: Equatable {
         let id: UUID
+        let url: URL
         let exists: Bool
     }
 
@@ -179,7 +349,7 @@ struct ShelfTable: NSViewRepresentable {
         func tableViewSelectionDidChange(_ notification: Notification) {
             guard !restoringSelection, let table = notification.object as? NSTableView else { return }
             let ids = Set(table.selectedRowIndexes.compactMap { items.indices.contains($0) ? items[$0].id : nil })
-            HairlineLog.record("shelf.selection selected=\(ids.count) names=\(items.filter { ids.contains($0.id) }.map { $0.url.lastPathComponent })")
+            HairlineLog.record("shelf.selection selected=\(ids.count)")
             selectionChanged?(ids)
         }
 
@@ -187,24 +357,24 @@ struct ShelfTable: NSViewRepresentable {
             guard items.indices.contains(row) else { return nil }
             let item = items[row]
             guard item.exists else {
-                HairlineLog.record("shelf.drag.blocked row=\(row) reason=file_missing path=\(item.url.path)")
+                HairlineLog.record("shelf.drag.blocked row=\(row) reason=file_missing")
                 return nil
             }
-            HairlineLog.record("shelf.drag.writer row=\(row) path=\(item.url.path)")
+            HairlineLog.record("shelf.drag.writer row=\(row)")
             return item.url as NSURL
         }
 
         func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
                        willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
             draggedIDs = Set(rowIndexes.compactMap { items.indices.contains($0) ? items[$0].id : nil })
-            HairlineLog.record("shelf.drag.sessionStarted rows=\(Array(rowIndexes)) names=\(items.filter { draggedIDs.contains($0.id) }.map { $0.url.lastPathComponent }) screenPoint=\(screenPoint)")
+            HairlineLog.record("shelf.drag.sessionStarted count=\(rowIndexes.count)")
             dragStarted?()
         }
 
         func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
                        endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-            let delivered = operation.contains(.copy) || operation.contains(.move) || operation.contains(.link)
-            HairlineLog.record("shelf.drag.ended operation=\(operation.rawValue) count=\(draggedIDs.count) result=\(delivered ? "delivered" : "kept_in_shelf") screenPoint=\(screenPoint)")
+            let delivered = operation.contains(.copy)
+            HairlineLog.record("shelf.drag.ended operation=\(operation.rawValue) count=\(draggedIDs.count) result=\(delivered ? "delivered" : "kept_in_shelf")")
             if delivered { accepted?(draggedIDs) }
             draggedIDs.removeAll()
             dragEnded?()
@@ -214,8 +384,6 @@ struct ShelfTable: NSViewRepresentable {
 
 final class ShelfNativeTableView: NSTableView {
     override func mouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        HairlineLog.record("shelf.row.mouseDown row=\(row(at: point)) modifiers=\(event.modifierFlags.rawValue)")
         super.mouseDown(with: event)
     }
 }

@@ -20,8 +20,11 @@ struct PanelState {
     mutating func expand() { isOpen = true; isExpanded = true }
     mutating func dragStarted() { dragging = true; isOpen = true; isExpanded = true }
     mutating func dragEnded() { dragging = false }
-    mutating func closeAfterDelay() {
-        if !overLine && !overPanel && !dragging { isOpen = false; isExpanded = false }
+    mutating func closeAfterDelay(autoHide: Bool = true) {
+        if autoHide && !overLine && !overPanel && !dragging { isOpen = false; isExpanded = false }
+    }
+    mutating func toggleExplicitly() {
+        if isOpen { escape() } else { openExplicitly() }
     }
     mutating func escape() { isOpen = false; isExpanded = false; overLine = false; overPanel = false }
 }

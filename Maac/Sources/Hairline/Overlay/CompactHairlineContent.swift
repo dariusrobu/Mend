@@ -4,47 +4,45 @@ import SwiftUI
 struct CompactHairlineContent: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject var ui: OverlayUI
-    @ObservedObject var shelf: ShelfStore
-    @ObservedObject var calendar: CalendarStore
-    @ObservedObject var media: SystemMediaStore
-    @ObservedObject var weather: WeatherStore
-    @ObservedObject var reminders: ReminderStore
+    let shelf: ShelfStore
+    let calendar: CalendarStore
+    let media: SystemMediaStore
+    let weather: WeatherStore
+    let reminders: ReminderStore
+    @ObservedObject var settings: HairlineSettings
+    let clock: HairlineClockStore
+    let timer: HairlineTimerStore
+    let monitor: SystemMonitor
     let layoutChanged: () -> Void
     let close: () -> Void
     let showSettings: () -> Void
+    let addReminder: () -> Void
+    let addEvent: () -> Void
     let dragStart: () -> Void
     let dragEnd: () -> Void
 
-    private var homeSize: NSSize {
-        HomePresentation.size(media: media, calendar: calendar,
-                              shelf: shelf, isDragging: ui.isDragging,
-                              selectedDate: ui.selectedDate)
-    }
-
     var body: some View {
         Group {
-            if ui.tab == .home {
+            if !ui.expanded {
+                Color.clear
+            } else if ui.tab == .home {
                 HairlineHome(ui: ui, shelf: shelf, calendar: calendar, media: media, weather: weather,
-                             reminders: reminders,
-                             isDragging: ui.isDragging, open: open,
-                             showSettings: showSettings,
+                             reminders: reminders, settings: settings, clock: clock, timer: timer, monitor: monitor,
+                             open: open, showSettings: showSettings, close: close, addReminder: addReminder, addEvent: addEvent,
                              dragStart: dragStart, dragEnd: dragEnd)
             } else {
                 detail
             }
         }
-        .frame(width: ui.tab == .home ? homeSize.width : 480,
-               height: ui.tab == .home ? homeSize.height : 342)
-        .foregroundStyle(Color(nsColor: .labelColor))
+        .frame(width: ui.tab == .home ? ui.homePlan.width : ui.detailSize.width,
+               height: ui.tab == .home ? ui.homePlan.height : ui.detailSize.height)
+        .foregroundStyle(.white)
+        .shadow(color: .black.opacity(0.22), radius: 1, x: 0, y: 1)
         .background {
-            if ui.tab == .home {
-                NotchPanelShape()
-                    .fill(Color(nsColor: .windowBackgroundColor).opacity(reduceTransparency ? 0.96 : 0.62))
-                    .overlay { NotchPanelShape().strokeBorder(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 0.8) }
-            } else {
-                NotchPanelShape()
-                    .fill(Color(nsColor: .windowBackgroundColor).opacity(0.96))
-                    .overlay { NotchPanelShape().strokeBorder(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 0.8) }
+            if ui.expanded {
+                HairlineStyle.glassSurface(NotchPanelShape(),
+                                           solid: settings.layout.surface == .solid || reduceTransparency,
+                                           strength: settings.layout.clampedGlassTint)
             }
         }
         .clipShape(NotchPanelShape())
@@ -72,7 +70,7 @@ struct CompactHairlineContent: View {
                 switch ui.tab {
                 case .shelf: ShelfView(store: shelf, dragStarted: dragStart, dragEnded: dragEnd)
                 case .calendar: HairlineCalendarView(store: calendar)
-                case .media: SystemMediaView(store: media)
+                case .media: SystemMediaView(store: media, preferredSource: settings.layout.preferredMediaSource)
                 case .home: EmptyView()
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -81,7 +79,6 @@ struct CompactHairlineContent: View {
 
     private func open(_ tab: HairlineTab) {
         withAnimation(.easeInOut(duration: 0.16)) { ui.tab = tab }
-        if tab == .calendar { calendar.activate() }
         layoutChanged()
     }
 

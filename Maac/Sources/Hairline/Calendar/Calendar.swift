@@ -1,7 +1,7 @@
 import EventKit
 import SwiftUI
 
-struct CalendarEntry: Identifiable {
+struct CalendarEntry: Identifiable, Equatable {
     let id: String
     let title: String
     let start: Date
@@ -10,7 +10,15 @@ struct CalendarEntry: Identifiable {
     let allDay: Bool
 }
 
-struct CalendarDay: Identifiable {
+enum NextEventRefreshPolicy {
+    static func shouldRefresh(now: Date, lastRefresh: Date, nextEnd: Date?, interval: TimeInterval = 300) -> Bool {
+        if let nextEnd, nextEnd <= now { return true }
+        let age = now.timeIntervalSince(lastRefresh)
+        return age < 0 || age >= interval
+    }
+}
+
+struct CalendarDay: Identifiable, Equatable {
     let date: Date
     let entries: [CalendarEntry]
     var id: Date { date }
@@ -20,7 +28,10 @@ enum CalendarGrouping {
     static func group(_ entries: [CalendarEntry], calendar: Calendar = .current) -> [CalendarDay] {
         let grouped = Dictionary(grouping: entries) { calendar.startOfDay(for: $0.start) }
         return grouped.keys.sorted().map { day in
-            CalendarDay(date: day, entries: grouped[day]!.sorted { $0.start < $1.start })
+            CalendarDay(date: day, entries: grouped[day]!.sorted {
+                if $0.start != $1.start { return $0.start < $1.start }
+                return $0.id < $1.id
+            })
         }
     }
 
@@ -70,114 +81,166 @@ enum CalendarDaySelection {
 
 @MainActor
 final class CalendarStore: ObservableObject {
-    enum Status { case inactive, loading, ready, denied, failed(String) }
+    enum Status: Equatable { case inactive, loading, ready, denied, failed(String) }
     @Published private(set) var status: Status = .inactive
-    @Published private(set) var calendars: [EKCalendar] = []
+    @Published private(set) var permission: AgendaAuthorization?
+    @Published private(set) var permissionIsSessionGrant = false
+    @Published private(set) var calendars: [AgendaCalendarChoice] = []
     @Published private(set) var days: [CalendarDay] = []
-    @Published private(set) var selectedIDs = Set(UserDefaults.standard.stringArray(forKey: "hairline.selectedCalendars") ?? [])
-    private var store: EKEventStore?
+    @Published private(set) var selectedIDs: Set<String>
+    let agenda: AgendaRefreshCoordinator
+    private let defaults: UserDefaults
     private var focusedDate = Date()
-    private var storeObserver: NSObjectProtocol?
-    private var pendingChangeRefresh: Task<Void, Never>?
-    private var lastRefresh = Date.distantPast
+    private var isVisible = false
+    private var requestingAccess = false
+    private var eventCreationInProgress = false
 
-    private func useStore(_ eventStore: EKEventStore) {
-        if let storeObserver { NotificationCenter.default.removeObserver(storeObserver) }
-        store = eventStore
-        storeObserver = NotificationCenter.default.addObserver(
-            forName: .EKEventStoreChanged, object: eventStore, queue: nil
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.scheduleChangeRefresh() }
-        }
-        HairlineLog.record("calendar.store observing_changes=true")
+    init(agenda: AgendaRefreshCoordinator? = nil, defaults: UserDefaults = .standard) {
+        self.agenda = agenda ?? AgendaRefreshCoordinator()
+        self.defaults = defaults
+        selectedIDs = Set(defaults.stringArray(forKey: "hairline.selectedCalendars") ?? [])
+        self.agenda.register(.calendar) { [weak self] in self?.loadSnapshot() }
     }
 
-    private func scheduleChangeRefresh() {
-        HairlineLog.record("calendar.change received")
-        pendingChangeRefresh?.cancel()
-        pendingChangeRefresh = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard !Task.isCancelled, let self else { return }
-            guard case .ready = self.status else { return }
-            self.loadCalendars(reason: "event_store_changed")
+    /// The overlay is the only visibility owner. Its Home and Calendar detail
+    /// both need the same cached calendar range; other tabs/hidden need none.
+    func setVisible(_ visible: Bool, around date: Date) {
+        let newlyVisible = visible && !isVisible
+        isVisible = visible
+        let rangeChanged = updateDate(date)
+        if !visible {
+            agenda.setVisible(.calendar, false)
+            return
         }
-    }
-
-    func refreshIfStale(maxAge: TimeInterval = 10) {
-        guard case .ready = status else { return }
-        guard Date().timeIntervalSince(lastRefresh) >= maxAge else { return }
-        refresh(reason: "panel_open")
-    }
-
-    func preparePreview() {
-        guard case .inactive = status else { return }
-        switch EKEventStore.authorizationStatus(for: .event) {
-        case .fullAccess, .authorized:
-            useStore(EKEventStore())
-            loadCalendars(reason: "existing_permission")
-        default:
-            break
+        let authorizationChanged = syncAuthorization()
+        if authorizationChanged { agenda.markDirty(.calendar) }
+        // Always catch up once on a true reopen, even if a notification was missed.
+        // Repeated layout sync while already open still does not fetch.
+        if newlyVisible {
+            agenda.markDirty(.calendar)
         }
+        agenda.setVisible(.calendar, true)
+        if !newlyVisible && (rangeChanged || authorizationChanged) { agenda.refreshIfDirty(.calendar) }
     }
 
     func activate() {
-        guard case .inactive = status else { refresh(); return }
-        status = .loading
-        let eventStore = EKEventStore()
-        useStore(eventStore)
-        switch EKEventStore.authorizationStatus(for: .event) {
-        case .fullAccess, .authorized: loadCalendars(reason: "activate")
+        switch agenda.provider.authorization(for: .calendar) {
+        case .authorized:
+            if syncAuthorization() { agenda.markDirty(.calendar) }
+            agenda.refreshIfDirty(.calendar)
         case .notDetermined:
-            eventStore.requestFullAccessToEvents { [weak self] granted, error in
-                Task { @MainActor in
-                    guard let self else { return }
-                    if granted { self.loadCalendars(reason: "permission_granted") }
-                    else { self.status = error.map { .failed($0.localizedDescription) } ?? .denied }
+            guard !requestingAccess else { return }
+            requestingAccess = true
+            setStatus(.loading)
+            agenda.provider.requestAccess(for: .calendar) { [weak self] granted, error in
+                guard let self else { return }
+                self.requestingAccess = false
+                if granted && self.agenda.provider.authorization(for: .calendar) == .authorized {
+                    _ = self.syncAuthorization()
+                    self.agenda.markDirty(.calendar, immediate: true)
+                } else {
+                    _ = self.syncAuthorization()
+                    self.setStatus(error.map { .failed($0.localizedDescription) } ?? .denied)
                 }
             }
-        default: status = .denied
+        case .denied:
+            _ = syncAuthorization()
         }
     }
 
+    /// Called only when the user explicitly opens the Add Event composer.
+    func eventCreationTargets() -> EventCreationTargets {
+        refreshPermissionStatus()
+        guard permission == .authorized else { return EventCreationTargets(choices: [], preferredID: nil) }
+        return agenda.provider.eventCreationTargets(selectedIDs: selectedIDs)
+    }
+
+    /// The composer may be visible while the hover panel is hidden.
+    /// No calendar data is written until the explicit Save action.
+    func createEvent(_ input: EventCreationInput) async -> EventCreationResult {
+        guard input.isValid else { return .invalidInput }
+        guard !eventCreationInProgress else { return .busy }
+        _ = syncAuthorization()
+        guard permission == .authorized else { return .permissionDenied }
+        eventCreationInProgress = true
+        defer { eventCreationInProgress = false }
+        let result = await agenda.provider.createEvent(input)
+        _ = syncAuthorization()
+        if result == .created { agenda.markDirty(.calendar, immediate: true) }
+        return result
+    }
+
+    /// The manual refresh button and calendar-selection changes are intentional
+    /// immediate refreshes. Hidden calls only mark the range dirty.
+    func refresh(around date: Date? = nil, reason: String = "manual") {
+        if let date { updateDate(date) }
+        if isVisible { _ = syncAuthorization() }
+        agenda.markDirty(.calendar, immediate: true)
+    }
     func toggle(_ id: String) {
         if selectedIDs.contains(id) { selectedIDs.remove(id) }
         else { selectedIDs.insert(id) }
-        UserDefaults.standard.set(Array(selectedIDs), forKey: "hairline.selectedCalendars")
+        defaults.set(Array(selectedIDs), forKey: "hairline.selectedCalendars")
         refresh(reason: "selection_changed")
     }
 
-    private func loadCalendars(reason: String) {
-        guard let store else { return }
-        store.refreshSourcesIfNecessary()
-        calendars = store.calendars(for: .event).sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-        HairlineLog.record("calendar.calendars reason=\(reason) available=\(calendars.count) selected=\(selectedIDs.count) matching=\(calendars.filter { selectedIDs.contains($0.calendarIdentifier) }.count)")
-        status = .ready
-        refresh(reason: reason)
+    @discardableResult
+    private func updateDate(_ date: Date) -> Bool {
+        let changed = !Calendar.current.isDate(focusedDate, equalTo: date, toGranularity: .month)
+        let dayChanged = !Calendar.current.isDate(focusedDate, inSameDayAs: date)
+        focusedDate = date
+        if dayChanged && !changed && isVisible && permission == .authorized && agenda.provider is LiveAgendaEventProvider {
+            HairlineLog.record("agenda.calendar selected_day_events=\(CalendarDaySelection.events(on: focusedDate, from: days).count)")
+        }
+        if changed { agenda.markDirty(.calendar) }
+        return changed
+    }
+    /// Recheck privacy status on an explicit settings visit or return from
+    /// System Settings. Hidden agenda stores never read any event content.
+    func refreshPermissionStatus() {
+        if syncAuthorization() { agenda.markDirty(.calendar, immediate: true) }
     }
 
-    func refresh(around date: Date? = nil, reason: String = "manual") {
-        if let date { focusedDate = date }
-        guard case .ready = status, let store else { return }
-        let chosen = calendars.filter { selectedIDs.contains($0.calendarIdentifier) }
-        guard !chosen.isEmpty else {
-            days = []
-            lastRefresh = Date()
-            HairlineLog.record("calendar.refresh reason=\(reason) result=no_selected_calendars available=\(calendars.count) selected=\(selectedIDs.count)")
-            return
+    @discardableResult
+    private func syncAuthorization() -> Bool {
+        let current = agenda.provider.authorization(for: .calendar)
+        let changed = current != permission
+        if changed { permission = current }
+        let session = agenda.provider.isSessionGrant(for: .calendar)
+        if permissionIsSessionGrant != session { permissionIsSessionGrant = session }
+        if changed && agenda.provider is LiveAgendaEventProvider {
+            HairlineLog.record("agenda.calendar authorization=\(current)")
         }
+        switch current {
+        case .authorized: setStatus(.ready)
+        case .notDetermined:
+            if !requestingAccess { setStatus(.inactive); clearData() }
+        case .denied:
+            if !requestingAccess { setStatus(.denied) }
+            clearData()
+        }
+        return changed
+    }
+    private func setStatus(_ updated: Status) { if status != updated { status = updated } }
+    private func clearData() {
+        if !days.isEmpty { days = [] }
+        if !calendars.isEmpty { calendars = [] }
+    }
+    private func loadSnapshot() {
+        guard isVisible else { return }
+        _ = syncAuthorization()
+        guard permission == .authorized else { return }
         let visible = CalendarMonth.days(containing: focusedDate)
-        guard let start = visible.first,
-              let last = visible.last,
+        guard let start = visible.first, let last = visible.last,
               let end = Calendar.current.date(byAdding: .day, value: 1, to: last) else { return }
-        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: chosen)
-        let entries = store.events(matching: predicate).map { event in
-            CalendarEntry(id: event.eventIdentifier ?? UUID().uuidString,
-                          title: event.title ?? "Untitled", start: event.startDate, end: event.endDate,
-                          calendarName: event.calendar.title, allDay: event.isAllDay)
+        let snapshot = agenda.provider.calendarSnapshot(from: start, to: end, selectedIDs: selectedIDs)
+        let updatedDays = CalendarGrouping.group(snapshot.events)
+        let changed = calendars != snapshot.calendars || days != updatedDays
+        if calendars != snapshot.calendars { calendars = snapshot.calendars }
+        if days != updatedDays { days = updatedDays }
+        if agenda.provider is LiveAgendaEventProvider {
+            HairlineLog.record("agenda.calendar fetched calendars=\(calendars.count) events=\(snapshot.events.count) selected_day_events=\(CalendarDaySelection.events(on: focusedDate, from: days).count) changed=\(changed)")
         }
-        days = CalendarGrouping.group(entries)
-        lastRefresh = Date()
-        HairlineLog.record("calendar.refresh reason=\(reason) chosen=\(chosen.count) events=\(entries.count) days=\(days.count) rangeStart=\(start.ISO8601Format()) rangeEnd=\(end.ISO8601Format())")
     }
 
 #if DEBUG
@@ -202,10 +265,22 @@ struct HairlineCalendarView: View {
                     .buttonStyle(.plain).help("Refresh events")
             }
             switch store.status {
-            case .inactive, .loading:
-                ProgressView("Checking Calendar access…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .inactive:
+                VStack(spacing: 10) {
+                    Image(systemName: "calendar.badge.plus").font(.title2)
+                    Text("Connect Calendar").font(.headline)
+                    Text("Allow access to see events and add an event when you click Save.").font(.caption).foregroundStyle(.secondary)
+                    Button("Enable Calendar") { store.activate() }.buttonStyle(.borderedProminent)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .loading:
+                ProgressView("Waiting for Calendar permission…").frame(maxWidth: .infinity, maxHeight: .infinity)
             case .denied:
-                ContentUnavailableView("Calendar access denied", systemImage: "calendar.badge.exclamationmark", description: Text("Shelf and Now Playing still work. You can change access in System Settings."))
+                VStack(spacing: 10) {
+                    Image(systemName: "calendar.badge.exclamationmark").font(.title2)
+                    Text("Calendar access not allowed").font(.headline)
+                    Button("Open System Settings") { AgendaPrivacySettings.open(.calendar) }
+                    Text("Privacy & Security → Calendars → Mend → Full Access").font(.caption).foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
             case .failed(let reason):
                 ContentUnavailableView("Calendar unavailable", systemImage: "calendar.badge.exclamationmark", description: Text(reason))
             case .ready:
