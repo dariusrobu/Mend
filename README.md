@@ -22,7 +22,7 @@
   <br><a href="docs/readme/demo/mend-demo.mp4"><b>Watch the 14-second demo (MP4)</b></a>
 </p>
 
-> **Source snapshot: v0.3.2.1, Build 50.** Published installers may be older than this source snapshot. Snap edge detection is intermittently unreliable on some multi-display configurations; this is a known beta issue.
+> **Source snapshot: v0.3.2.1, Build 51.** Published installers may be older than this source snapshot. Build 51 improves edge snapping reliability by validating window identity during drag and again before placement. Repeated snapping tests passed on the development setup; please report any remaining multi-display regressions.
 
 > **Beta development build.** Mend is under active development. Some tools depend on your macOS version, connected hardware, and granted permissions. Check the release notes before downloading.
 
