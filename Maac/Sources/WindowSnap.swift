@@ -300,6 +300,53 @@ enum SnapWindowLookupGeometry {
                 abs(frame.width - target.width) <= tolerance && abs(frame.height - target.height) <= tolerance
         } }
     }
+    // The AX and WindowServer samples are taken at different times during
+    // native dragging. The exact same ID/PID must remain present, and the AX
+    // candidate must share dimensions and lie on the bounded sampled motion
+    // corridor. This is a preview-only heuristic; actual mutation requires a
+    // fresh, settled and unambiguous exact geometry match after mouse-up.
+    static func matchingMovingIndices(frames:[CGRect],before:CGRect,after:CGRect,tolerance:CGFloat=5)->[Int] {
+        let dx=after.minX-before.minX,dy=after.minY-before.minY
+        let travel=hypot(dx,dy)
+        guard travel.isFinite,travel>=tolerance,
+              abs(before.width-after.width)<=tolerance,abs(before.height-after.height)<=tolerance else{return []}
+        return frames.indices.filter{ index in
+            let frame=frames[index]
+            guard abs(frame.width-before.width)<=tolerance,abs(frame.height-before.height)<=tolerance else{return false}
+            let x=frame.minX-before.minX,y=frame.minY-before.minY
+            let projection=(x*dx+y*dy)/(travel*travel)
+            guard projection>=(-tolerance/travel),projection<=1+tolerance/travel else{return false}
+            return hypot(x-projection*dx,y-projection*dy)<=tolerance
+        }
+    }
+    static func framesAgree(_ a:CGRect,_ b:CGRect,tolerance:CGFloat=5)->Bool {
+        abs(a.minX-b.minX)<=tolerance && abs(a.minY-b.minY)<=tolerance &&
+        abs(a.width-b.width)<=tolerance && abs(a.height-b.height)<=tolerance
+    }
+    enum IdentityPhase:Equatable {case preview,settled}
+    static func identityMatches(frames:[CGRect],samples:[CGRect],phase:IdentityPhase)->[Int] {
+        guard let before=samples.first,let after=samples.last else{return []}
+        switch phase {
+        case .settled:
+            // No motion corridor at release. The identified Quartz window must
+            // have settled and the AX window must agree with the current frame.
+            guard framesAgree(before,after,tolerance:3) else{return []}
+            return frames.indices.filter{framesAgree(frames[$0],after)}
+        case .preview:
+            let exact=matchingIndices(frames:frames,against:samples,tolerance:5)
+            let moving=zip(samples,samples.dropFirst()).flatMap{
+                matchingMovingIndices(frames:frames,before:$0.0,after:$0.1)
+            }
+            return Array(Set(exact+moving)).sorted()
+        }
+    }
+    static func uniqueIdentity(frames:[CGRect],samples:[CGRect],phase:IdentityPhase)->Int? {
+        let matches=identityMatches(frames:frames,samples:samples,phase:phase)
+        return matches.count==1 ? matches.first:nil
+    }
+    static func mayResolve(attempts:Int,edgeRelevant:Bool)->Bool {
+        attempts < (edgeRelevant ? 4:2)
+    }
     static func shouldResolve(start: CGPoint, point: CGPoint) -> Bool {
         hypot(point.x - start.x, point.y - start.y) >= 16
     }
@@ -400,46 +447,85 @@ private enum SnapAX {
     /// A window may have moved or resized since mouseDown, so refresh its bounds
     /// before and after bounded AX enumeration. Ambiguity fails closed; do not
     /// guess a window from the current pointer or use system-wide AX hit-testing.
-    static func resolve(_ original: SnapWindowSnapshot, top: CGFloat, diagnostic: ((String) -> Void)? = nil, stillCurrent: () -> Bool) -> SnapWindowRecord? {
-        guard original.pid > 0, original.pid != SnapQuartzWindows.ownPID, stillCurrent() else {
-            diagnostic?("invalid owner or stale gesture"); return nil
+    static func resolve(_ original:SnapWindowSnapshot,top:CGFloat,
+                        phase:SnapWindowLookupGeometry.IdentityPhase = .preview,
+                        diagnostic:((String)->Void)?=nil,stillCurrent:()->Bool)->SnapWindowRecord? {
+        guard original.pid>0,original.pid != SnapQuartzWindows.ownPID,stillCurrent() else{
+            diagnostic?("invalid owner or stale gesture");return nil
         }
-        guard let current = SnapQuartzWindows.current(for: original) else {
-            diagnostic?("original Quartz window unavailable"); return nil
+        guard let current=SnapQuartzWindows.current(for:original) else{
+            diagnostic?("original Quartz window unavailable");return nil
         }
-        let app = AXUIElementCreateApplication(original.pid)
+        let app=AXUIElementCreateApplication(original.pid)
         prepare(app)
-        guard stillCurrent(), let windows = attribute(app, kAXWindowsAttribute as String) as? [AXUIElement] else {
-            diagnostic?("AXWindows unavailable or stale gesture"); return nil
+        guard stillCurrent(),let windows=attribute(app,kAXWindowsAttribute as String) as? [AXUIElement] else{
+            diagnostic?("AXWindows unavailable or stale gesture");return nil
         }
-        guard !windows.isEmpty, windows.count <= 30 else {
-            diagnostic?("AX window count=\(windows.count) outside bounds"); return nil
+        guard !windows.isEmpty,windows.count<=30 else{
+            diagnostic?("AX window count=\(windows.count) outside bounds");return nil
         }
-        let deadline = ProcessInfo.processInfo.systemUptime + 0.45
-        var elements: [AXUIElement] = [], frames: [CGRect] = []
+        let deadline=ProcessInfo.processInfo.systemUptime+0.45
+        var elements:[AXUIElement]=[],frames:[CGRect]=[]
         for window in windows {
-            guard stillCurrent(), ProcessInfo.processInfo.systemUptime < deadline else {
-                diagnostic?("AX geometry enumeration deadline/cancelled frames=\(frames.count)/\(windows.count)"); return nil
+            guard stillCurrent(),ProcessInfo.processInfo.systemUptime<deadline else{
+                diagnostic?("AX geometry enumeration deadline/cancelled frames=\(frames.count)/\(windows.count)");return nil
             }
-            guard foreign(window) else { diagnostic?("AX foreign owner mismatch"); return nil }
+            var owner:pid_t=0
+            guard foreign(window),AXUIElementGetPid(window,&owner) == .success,owner==original.pid else{
+                diagnostic?("AX owner mismatch");return nil
+            }
             prepare(window)
-            if let rect = frame(window, top: top) { elements.append(window); frames.append(rect) }
+            if let rect=frame(window,top:top){elements.append(window);frames.append(rect)}
         }
-        guard stillCurrent(), let refreshed = SnapQuartzWindows.current(for: original) else {
-            diagnostic?("Quartz refresh unavailable or stale"); return nil
+        guard stillCurrent(),let refreshed=SnapQuartzWindows.current(for:original) else{
+            diagnostic?("Quartz refresh unavailable or stale");return nil
         }
-        let geometry = [current.appKitFrame(top: top), refreshed.appKitFrame(top: top)]
-        let matches = SnapWindowLookupGeometry.matchingIndices(frames: frames, against: geometry)
-        var eligible: [AXUIElement] = []
-        for index in matches {
-            guard stillCurrent(), ProcessInfo.processInfo.systemUptime < deadline else {
-                diagnostic?("AX eligibility deadline/cancelled"); return nil
+        var geometry=[current.appKitFrame(top:top),refreshed.appKitFrame(top:top)]
+        var matches=SnapWindowLookupGeometry.identityMatches(frames:frames,samples:geometry,phase:phase)
+        // One fresh WindowServer observation can bracket an AX position that
+        // was newer than Quartz's first response. Only the active drag worker
+        // sleeps, never the main/input thread. Never broaden settled matching.
+        if phase == .preview,matches.isEmpty,stillCurrent(),ProcessInfo.processInfo.systemUptime+0.02<deadline {
+            Thread.sleep(forTimeInterval:0.016)
+            if stillCurrent(),let extra=SnapQuartzWindows.current(for:original){
+                geometry.append(extra.appKitFrame(top:top))
+                matches=SnapWindowLookupGeometry.identityMatches(frames:frames,samples:geometry,phase:phase)
             }
-            if isEligible(elements[index]) { eligible.append(elements[index]) }
         }
-        diagnostic?("AX windows=\(windows.count) frames=\(frames.count) matches=\(matches.count) eligible=\(eligible.count) current=\(stillCurrent())")
-        guard eligible.count == 1, stillCurrent() else { return nil }
-        return SnapWindowRecord(element: eligible[0], frame: original.appKitFrame(top: top), title: "")
+        if matches.count != 1 {
+            diagnostic?("AX identity \(matches.isEmpty ? "geometry mismatch" : "ambiguous") phase=\(phase) quartzSamples=\(geometry) axFrames=\(frames)")
+            diagnostic?("AX windows=\(windows.count) frames=\(frames.count) matches=\(matches.count) eligible=0 current=\(stillCurrent())")
+            return nil
+        }
+        guard let index=matches.first,stillCurrent(),ProcessInfo.processInfo.systemUptime<deadline,
+              isEligible(elements[index]) else{
+            diagnostic?("AX identity ineligible/cancelled phase=\(phase)");return nil
+        }
+        if phase == .settled {
+            // Validate again after AX eligibility checks. A later-window or
+            // moved-window result is never trusted just because its title/PID matches.
+            guard stillCurrent(),let latest=SnapQuartzWindows.current(for:original),
+                  let axFrame=frame(elements[index],top:top),
+                  SnapWindowLookupGeometry.framesAgree(latest.appKitFrame(top:top),axFrame),
+                  SnapWindowLookupGeometry.framesAgree(geometry.last!,latest.appKitFrame(top:top),tolerance:3) else{
+                diagnostic?("settled identity changed during validation");return nil
+            }
+        }
+        diagnostic?("AX windows=\(windows.count) frames=\(frames.count) matches=1 eligible=1 phase=\(phase) current=\(stillCurrent())")
+        guard stillCurrent() else{return nil}
+        return SnapWindowRecord(element:elements[index],frame:original.appKitFrame(top:top),title:"")
+    }
+    static func resolveAfterRelease(_ original:SnapWindowSnapshot,top:CGFloat,diagnostic:((String)->Void)?,
+                                    stillCurrent:()->Bool)->SnapWindowRecord? {
+        for attempt in 1...2 {
+            guard stillCurrent() else{return nil}
+            if attempt>1{Thread.sleep(forTimeInterval:0.08)}
+            guard stillCurrent() else{return nil}
+            if let record=resolve(original,top:top,phase:.settled,diagnostic:{diagnostic?("attempt=\(attempt) \($0)")},stillCurrent:stillCurrent){
+                return record
+            }
+        }
+        return nil
     }
     static func focused(pid: pid_t, top: CGFloat) -> SnapWindowRecord? {
         guard pid > 0, pid != SnapQuartzWindows.ownPID else { return nil }
@@ -626,6 +712,8 @@ final class WindowSnapController: NSObject {
     private var mouseDownPoint: CGPoint?
     private var lookupBusy = false
     private var lookupAttempts = 0
+    private var nextLookupAt:TimeInterval=0
+    private var lookupRetryWork:DispatchWorkItem?
     private var positionBusy = false
     private var pendingPoint: CGPoint?
     private var pendingFlags: CGEventFlags = []
@@ -798,64 +886,96 @@ final class WindowSnapController: NSObject {
             }
             clear()
             let serial = generation, top = self.top, gate = self.gate
-            if let target, travelled, current != nil || original != nil {
-                queue.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-                    guard gate.allows(serial) else { return }
-                    let record = current?.record ?? original.flatMap { SnapAX.resolve($0, top: top, diagnostic:{
+            if let target,travelled,let original {
+                queue.asyncAfter(deadline:.now()+0.06){[weak self] in
+                    guard gate.allows(serial) else{return}
+                    let record=SnapAX.resolveAfterRelease(original,top:top,diagnostic:{
                         Diagnostics.log("SNAPTRACE release AX gesture=\(serial) \($0)")
-                    }) { gate.allows(serial) } }
-                    guard gate.allows(serial) else { return }
-                    guard let record else { Diagnostics.log("SNAP release rejected: AX window unresolved"); return }
-                    guard let finalFrame = SnapAX.frame(record.element, top: top) else {
-                        Diagnostics.log("SNAP release rejected: AX frame unavailable"); return
+                    }){gate.allows(serial)}
+                    guard gate.allows(serial) else{return}
+                    guard let record else{Diagnostics.log("SNAP release rejected: settled AX identity unresolved");return}
+                    guard let finalFrame=SnapAX.frame(record.element,top:top),
+                          let finalQuartz=SnapQuartzWindows.current(for:original),
+                          SnapWindowLookupGeometry.framesAgree(finalFrame,finalQuartz.appKitFrame(top:top)) else{
+                        Diagnostics.log("SNAP release rejected: exact window changed after settled lookup");return
                     }
-                    guard SnapWindowLookupGeometry.movedWithoutResizing(before: record.frame, after: finalFrame) else {
-                        Diagnostics.log("SNAP release rejected: no movement or window resized"); return
+                    guard SnapWindowLookupGeometry.movedWithoutResizing(before:record.frame,after:finalFrame) else{
+                        Diagnostics.log("SNAP release rejected: no movement or window resized");return
                     }
-                    DispatchQueue.main.async {
-                        guard let self, self.generation == serial, self.isEnabled, !self.pickerPaused else { return }
-                        self.apply(record, to: target, origin: record.frame, serial: serial)
+                    DispatchQueue.main.async{
+                        guard let self,self.generation==serial,self.isEnabled,!self.pickerPaused else{return}
+                        self.apply(record,to:target,origin:record.frame,serial:serial)
                     }
                 }
-            } else if let current, settings.synchronizedResize {
-                let screenFrames = displayScreens.map(\.visibleFrame)
-                let apps = eligibleApps()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-                    guard let self, self.generation == serial, !self.pickerPaused, self.isEnabled else { return }
-                    self.resizeNeighbors(current.record, top: top, screens: screenFrames, apps: apps, gap: CGFloat(settings.gap), serial: serial)
+            }else if current != nil,settings.synchronizedResize,let original {
+                let screenFrames=displayScreens.map(\.visibleFrame)
+                let apps=eligibleApps()
+                queue.asyncAfter(deadline:.now()+0.06){[weak self] in
+                    guard gate.allows(serial),
+                          let record=SnapAX.resolveAfterRelease(original,top:top,diagnostic:{
+                              Diagnostics.log("SNAPTRACE resize AX gesture=\(serial) \($0)")
+                          },stillCurrent:{gate.allows(serial)}) else{return}
+                    DispatchQueue.main.async{
+                        guard let self,self.generation==serial,!self.pickerPaused,self.isEnabled else{return}
+                        self.resizeNeighbors(record,top:top,screens:screenFrames,apps:apps,gap:CGFloat(settings.gap),serial:serial)
+                    }
                 }
             }
         default: break
         }
     }
+    private func scheduleLookupRetry(serial:UInt64) {
+        guard lookupRetryWork==nil,generation==serial,mouseDown,drag==nil,
+              let next=pendingPoint,selectionCouldBeRelevant(at:appKitPoint(next),flags:pendingFlags),
+              SnapWindowLookupGeometry.mayResolve(attempts:lookupAttempts,edgeRelevant:true) else{return}
+        let delay=max(0.01,nextLookupAt-ProcessInfo.processInfo.systemUptime)
+        let work=DispatchWorkItem{[weak self] in
+            guard let self,self.generation==serial else{return}
+            self.lookupRetryWork=nil
+            guard self.mouseDown,self.drag==nil,let point=self.pendingPoint,
+                  self.selectionCouldBeRelevant(at:self.appKitPoint(point),flags:self.pendingFlags) else{return}
+            self.probeIfNeeded()
+        }
+        lookupRetryWork=work
+        DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:work)
+    }
+
     private func probeIfNeeded() {
-        guard mouseDown, let point = pendingPoint, let startPoint = mouseDownPoint,
-              SnapWindowLookupGeometry.shouldResolve(start: startPoint, point: point) else { return }
-        // Delay foreign-process AX work until this is clearly a drag. Ordinary
-        // clicks (including clicks in Mend settings) will do no AX lookup.
+        guard mouseDown,let point=pendingPoint,let startPoint=mouseDownPoint,
+              SnapWindowLookupGeometry.shouldResolve(start:startPoint,point:point) else{return}
+        // No AX lookup on a click. A moving AX window may consume early
+        // attempts; keep two more for a real snap target, with cooldown.
         guard let drag else {
-            guard !lookupBusy, lookupAttempts < 2, let original = capturedWindow else { return }
-            lookupBusy = true; lookupAttempts += 1
-            let serial = generation, top = self.top, gate = self.gate, attempt=lookupAttempts, tracing=traceActive
-            queue.async { [weak self] in
-                let record = SnapAX.resolve(original, top: top, diagnostic:tracing ? {
+            let relevant=selectionCouldBeRelevant(at:appKitPoint(point),flags:pendingFlags)
+            guard !lookupBusy,SnapWindowLookupGeometry.mayResolve(attempts:lookupAttempts,edgeRelevant:relevant),
+                  let original=capturedWindow else{return}
+            let now=ProcessInfo.processInfo.systemUptime
+            guard now>=nextLookupAt else{
+                if relevant{scheduleLookupRetry(serial:generation)}
+                return
+            }
+            lookupRetryWork?.cancel();lookupRetryWork=nil
+            lookupBusy=true;lookupAttempts+=1
+            let serial=generation,top=self.top,gate=self.gate,attempt=lookupAttempts,tracing=traceActive
+            queue.async{[weak self] in
+                let record=SnapAX.resolve(original,top:top,phase:.preview,diagnostic:tracing ? {
                     Diagnostics.log("SNAPTRACE lookup gesture=\(serial) attempt=\(attempt) \($0)")
-                } : nil) { gate.allows(serial) }
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.lookupBusy = false
-                    guard self.generation == serial, self.mouseDown, !self.pickerPaused, self.isEnabled else {
-                        // A newer drag may have been captured while the old
-                        // worker finished; reconcile its pending movement.
-                        self.probeIfNeeded(); return
+                }:nil){gate.allows(serial)}
+                DispatchQueue.main.async{
+                    guard let self else{return}
+                    self.lookupBusy=false
+                    guard self.generation==serial,self.mouseDown,!self.pickerPaused,self.isEnabled else{
+                        self.probeIfNeeded();return
                     }
-                    if self.traceActive { Diagnostics.log("SNAPTRACE lookup result gesture=\(serial) resolved=\(record != nil)") }
-                    if let record {
-                        self.drag = Drag(record: record, startPoint: startPoint)
+                    if self.traceActive{Diagnostics.log("SNAPTRACE lookup result gesture=\(serial) resolved=\(record != nil)")}
+                    if let record{
+                        self.lookupRetryWork?.cancel();self.lookupRetryWork=nil
+                        self.drag=Drag(record:record,startPoint:startPoint)
                         self.probeIfNeeded()
+                    }else{
+                        self.nextLookupAt=ProcessInfo.processInfo.systemUptime+0.12
+                        self.scheduleLookupRetry(serial:serial)
                     }
-                    // If the moving frame changed during enumeration, the next
-                    // mouse-drag event may make one bounded retry. Never poll.
                 }
             }
             return
@@ -1124,6 +1244,7 @@ final class WindowSnapController: NSObject {
         generation &+= 1
         gate.set(generation)
         drag = nil; capturedWindow = nil; mouseDownPoint = nil; lookupAttempts = 0
+        lookupRetryWork?.cancel();lookupRetryWork=nil;nextLookupAt=0
         captureReason="not started";gestureDragEvents=0;positionResult="not probed"
         mouseDown = false; pendingPoint = nil; pendingFlags = []; lastProbe = 0
         clearSelection()

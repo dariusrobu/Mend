@@ -22,7 +22,7 @@
   <br><a href="docs/readme/demo/mend-demo.mp4"><b>Watch the 14-second demo (MP4)</b></a>
 </p>
 
-> **Source snapshot: v0.3.2.1, Build 50.** Published installers may be older than this source snapshot. Snap edge detection is intermittently unreliable on some multi-display configurations; this is a known beta issue.
+> **Source snapshot: v0.3.2.1, Build 51.** Published installers may be older than this source snapshot. Build 51 improves edge snapping reliability by validating window identity during drag and again before placement. Repeated snapping tests passed on the development setup; please report any remaining multi-display regressions.
 
 > **Beta development build.** Mend is under active development. Some tools depend on your macOS version, connected hardware, and granted permissions. Check the release notes before downloading.
 
@@ -121,6 +121,10 @@ Run `zsh create-dmg.sh` to package a locally signed development DMG. The build t
 ## Feedback
 
 Have an idea or found a bug? [Open an issue](https://github.com/dariusrobu/Mend/issues). Include your macOS version, Mac architecture, Mend version and steps to reproduce. Review any diagnostics for personal information before sharing. Beta feedback is especially welcome for multi-display layouts, desktop gestures and window management.
+
+## License
+
+Mend’s original code is **source-available under the [MIT License with the Commons Clause v1.0 condition](LICENSE)**. Personal and internal professional use, modification, and free redistribution are permitted subject to the license terms. Selling Mend, or a product or service whose value derives entirely or substantially from Mend, requires separate permission from the licensor. This is not an OSI-approved open-source license. Separately licensed third-party components retain their own terms; MediaRemote Adapter remains BSD 3-Clause.
 
 ## Credits
 
